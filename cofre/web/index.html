@@ -137,6 +137,14 @@ async function carregarPublicacoes() {
     const td1 = document.createElement("td"); td1.append(a);
     const td2 = document.createElement("td"); td2.textContent = p.quantidade;
     const tdSeq = document.createElement("td"); tdSeq.textContent = p.seq ?? "—";
+    const ec = p.elos_chave || [];
+    if (ec.length) {
+      const extra = document.createElement("span");
+      extra.style.color = "var(--suave)";
+      extra.textContent = ec.length === 1 ? ` + chave no elo ${ec[0]}` : ` + chaves nos elos ${ec.join(", ")}`;
+      extra.title = "chave gravada na própria blockchain, a pedido de quem comprou";
+      tdSeq.append(extra);
+    }
     const td3 = document.createElement("td"); const c = document.createElement("code");
     c.textContent = p.txid ? p.txid.slice(0, 20) + "…" : "aguardando"; td3.append(c);
     tr.append(td1, td2, tdSeq, td3);

@@ -336,7 +336,11 @@ class Cofre:
 
     def publicacoes(self) -> list[dict]:
         with self._trava:
+            linhas = self.db.execute("SELECT p.*, f.seq FROM publicacoes p LEFT JOIN fila f ON f.txid = p.txid"
+                                     " ORDER BY p.bloco DESC LIMIT 100").fetchall()
+            elos_chave: dict[int, list[int]] = {}
+            for r in self.db.execute("SELECT bloco, elo_chave FROM pedidos WHERE elo_chave IS NOT NULL"
+                                     " ORDER BY elo_chave"):
+                elos_chave.setdefault(r["bloco"], []).append(r["elo_chave"])
             return [{"bloco": r["bloco"], "quantidade": r["quantidade"], "resumo": r["resumo"], "txid": r["txid"],
-                     "seq": r["seq"]}
-                    for r in self.db.execute("SELECT p.*, f.seq FROM publicacoes p LEFT JOIN fila f ON f.txid = p.txid"
-                                             " ORDER BY p.bloco DESC LIMIT 100")]
+                     "seq": r["seq"], "elos_chave": elos_chave.get(r["bloco"], [])} for r in linhas]

@@ -184,6 +184,7 @@ class TestCofre(unittest.TestCase):
         self.assertEqual(self.cofre.publicacao(110)["chaves_na_cadeia"],
                          [{"pedido": com["id"], "seq": 2, "txid": f"{3:064x}"}])
         self.assertEqual([e["tipo"] for e in self.cofre.elos()], ["chave", "publicacao", "inicio"])
+        self.assertEqual([(p["seq"], p["elos_chave"]) for p in self.cofre.publicacoes()], [(1, [2])])
         self.cofre.tick()
         self.assertEqual(len(self.cadeia.elos), 3)  # não grava de novo
 
