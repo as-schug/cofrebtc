@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cofrebtc — chaves com data marcada</title>
+<style>
+  :root { --fundo:#f6f5f2; --texto:#1d1d1b; --suave:#6b6a66; --borda:#dddbd5; --acento:#b5651d; --ok:#2e7d4f; --cartao:#fff; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fundo:#161615; --texto:#ecebe7; --suave:#9c9a94; --borda:#34332f; --acento:#e0954f; --ok:#5cbf86; --cartao:#1f1f1d; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--fundo); color:var(--texto); font:16px/1.5 system-ui, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 18px; margin: 0 0 12px; }
+  p.sub { color: var(--suave); margin: 0 0 24px; }
+  section { background: var(--cartao); border: 1px solid var(--borda); border-radius: 10px; padding: 20px; margin-bottom: 20px; }
+  label { display:block; font-size:14px; color:var(--suave); margin-bottom:4px; }
+  input, select, button { font: inherit; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--borda); background: var(--fundo); color: var(--texto); }
+  button { background: var(--acento); color: #fff; border: none; cursor: pointer; }
+  button.secundario { background: transparent; color: var(--acento); border: 1px solid var(--acento); }
+  .linha { display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end; }
+  code, pre { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+  pre { background: var(--fundo); border:1px solid var(--borda); border-radius:6px; padding:10px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+  .estado { font-weight:600; }
+  .estado.pago, .estado.publicado { color: var(--ok); }
+  .aviso { border-left: 3px solid var(--acento); padding: 4px 12px; color: var(--suave); font-size: 14px; }
+  table { width:100%; border-collapse: collapse; font-size: 14px; }
+  td, th { text-align:left; padding:6px 4px; border-bottom:1px solid var(--borda); }
+  .erro { color: #c0392b; }
+</style>
+</head>
+<body>
+<main>
+  <h1>cofrebtc</h1>
+  <p class="sub">Você paga, recebe uma chave pública e a promessa assinada de que a chave privada será revelada no bloco que escolher.</p>
+
+  <section>
+    <h2>Pedir uma chave</h2>
+    <p id="info">Carregando…</p>
+    <div class="linha">
+      <div><label for="bloco">Revelar no bloco</label><input id="bloco" type="number" min="0" style="width:140px"></div>
+      <div><label for="forma">Pagar com</label><select id="forma"></select></div>
+      <button id="pedir">Pedir</button>
+    </div>
+    <p id="erro" class="erro"></p>
+  </section>
+
+  <section id="cartao-pedido" hidden>
+    <h2>Seu pedido</h2>
+    <p>Estado: <span id="estado" class="estado"></span> · revela no bloco <b id="p-bloco"></b></p>
+    <div id="cobranca-caixa">
+      <label>Cobrança</label>
+      <pre id="cobranca"></pre>
+      <button id="simular" class="secundario" hidden>Simular pagamento</button>
+    </div>
+    <div id="recibo-caixa" hidden>
+      <label>Recibo (guarde este arquivo)</label>
+      <pre id="recibo"></pre>
+      <button id="baixar" class="secundario">Baixar recibo.json</button>
+    </div>
+    <p class="aviso">O serviço conhece a chave privada desde já. Combine-a com um segredo seu
+      (<code>python -m cofre.cliente combinar recibo.json</code>) para que ninguém, nem o serviço, abra sozinho.</p>
+  </section>
+
+  <section>
+    <h2>Chaves já reveladas</h2>
+    <table><thead><tr><th>Bloco</th><th>Chaves</th><th>Marca na cadeia (txid)</th></tr></thead><tbody id="publicacoes"></tbody></table>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let info = null, pedidoId = localStorage.getItem("cofre-pedido"), ultimo = null;
+
+async function api(caminho, corpo) {
+  const r = await fetch(caminho, corpo ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(corpo) } : {});
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.erro || r.statusText);
+  return d;
+}
+
+const NOMES = { ln: "Lightning", onchain: "On-chain", simulado: "Simulado" };
+
+async function carregarInfo() {
+  info = await api("/api/info");
+  $("info").textContent = `Altura atual: ${info.altura} · preço: ${info.preco_sats.toLocaleString("pt-BR")} sats · escolha um bloco entre ${info.bloco_minimo} e ${info.bloco_maximo}.`;
+  const sel = $("forma");
+  if (!sel.options.length) {
+    for (const f of info.formas) sel.add(new Option(NOMES[f] || f, f));
+    $("bloco").value = info.bloco_minimo + 10;
+  }
+}
+
+function mostrar(p) {
+  ultimo = p;
+  $("cartao-pedido").hidden = false;
+  $("estado").textContent = p.estado.replace("_", " ");
+  $("estado").className = "estado " + p.estado;
+  $("p-bloco").textContent = p.bloco;
+  $("cobranca").textContent = p.cobranca;
+  $("cobranca-caixa").hidden = !!p.recibo;
+  $("simular").hidden = !(info && info.simulado && p.forma === "simulado" && p.estado === "aguardando");
+  $("recibo-caixa").hidden = !p.recibo;
+  if (p.recibo) $("recibo").textContent = JSON.stringify(p.recibo, null, 2);
+  if (p.aviso) $("erro").textContent = p.aviso;
+}
+
+async function atualizarPedido() {
+  if (!pedidoId) return;
+  try { mostrar(await api("/api/pedidos/" + pedidoId)); } catch { pedidoId = null; localStorage.removeItem("cofre-pedido"); }
+}
+
+async function carregarPublicacoes() {
+  const lista = await api("/api/blocos");
+  $("publicacoes").innerHTML = "";
+  for (const p of lista) {
+    const tr = document.createElement("tr");
+    const a = document.createElement("a");
+    a.href = "/api/blocos/" + p.bloco; a.textContent = p.bloco;
+    const td1 = document.createElement("td"); td1.append(a);
+    const td2 = document.createElement("td"); td2.textContent = p.quantidade;
+    const td3 = document.createElement("td"); const c = document.createElement("code");
+    c.textContent = p.txid ? p.txid.slice(0, 20) + "…" : "aguardando"; td3.append(c);
+    tr.append(td1, td2, td3);
+    $("publicacoes").append(tr);
+  }
+  if (!lista.length) $("publicacoes").innerHTML = '<tr><td colspan="3">Nenhuma ainda.</td></tr>';
+}
+
+$("pedir").onclick = async () => {
+  $("erro").textContent = "";
+  try {
+    const p = await api("/api/pedidos", { bloco: parseInt($("bloco").value, 10), forma: $("forma").value });
+    pedidoId = p.id; localStorage.setItem("cofre-pedido", p.id); mostrar(p);
+  } catch (e) { $("erro").textContent = e.message; }
+};
+$("simular").onclick = async () => {
+  try { mostrar(await api(`/api/pedidos/${pedidoId}/simular`, {})); } catch (e) { $("erro").textContent = e.message; }
+};
+$("baixar").onclick = () => {
+  const blob = new Blob([JSON.stringify(ultimo.recibo, null, 2)], { type: "application/json" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "recibo.json"; a.click();
+};
+
+async function ciclo() {
+  try { await carregarInfo(); await atualizarPedido(); await carregarPublicacoes(); } catch (e) { $("info").textContent = e.message; }
+}
+ciclo(); setInterval(ciclo, 3000);
+</script>
+</body>
+</html>

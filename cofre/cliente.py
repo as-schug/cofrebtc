@@ -1,0 +1,183 @@
+"""Ferramenta do cliente: pedir, conferir, combinar com um segredo próprio, selar e abrir.
+
+    python -m cofre.cliente pedir --servidor URL --bloco N [--forma ln]
+    python -m cofre.cliente buscar --servidor URL ID [-o recibo.json]
+    python -m cofre.cliente conferir-recibo recibo.json [--servico HEX]
+    python -m cofre.cliente combinar recibo.json [--segredo segredo.txt] [-o combinada.json]
+    python -m cofre.cliente selar combinada.json "mensagem" [-o selo.json]
+    python -m cofre.cliente abrir selo.json --segredo segredo.txt --servidor URL
+    python -m cofre.cliente conferir-publicacao --servidor URL N [--bitcoin-pasta PASTA]
+
+"combinar" é a derivação própria do cliente: P_total = P_N (do serviço) + P_cliente.
+Quem tiver a combinada pode selar mensagens que só abrem com as duas partes:
+a do serviço (revelada no bloco N) e o segredo do cliente.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import secrets
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from . import chaves, secp, selo
+from .cadeia import achar_marca
+
+
+def _http(url: str, corpo: dict | None = None) -> dict:
+    dados = None if corpo is None else json.dumps(corpo).encode()
+    req = urllib.request.Request(url, data=dados, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("erro", e.reason)
+        except ValueError:
+            msg = e.reason
+        raise SystemExit(f"servidor respondeu {e.code}: {msg}") from e
+
+
+def _ler(caminho: str) -> dict:
+    return json.loads(Path(caminho).read_text(encoding="utf-8"))
+
+
+def _gravar(obj: dict, caminho: str | None) -> None:
+    texto = json.dumps(obj, indent=2, ensure_ascii=False)
+    if caminho:
+        Path(caminho).write_text(texto + "\n", encoding="utf-8")
+        print(f"gravado em {caminho}")
+    else:
+        print(texto)
+
+
+def ler_segredo(caminho: str, criar: bool = False) -> int:
+    p = Path(caminho)
+    if not p.exists():
+        if not criar:
+            raise SystemExit(f"segredo não encontrado: {caminho}")
+        k = secrets.randbelow(secp.N - 1) + 1
+        p.write_text(k.to_bytes(32, "big").hex() + "\n", encoding="utf-8")
+        print(f"segredo novo criado em {caminho} — guarde-o; sem ele, nada abre", file=sys.stderr)
+        return k
+    k = int(p.read_text(encoding="utf-8").strip(), 16)
+    if not secp.privada_valida(k):
+        raise SystemExit("segredo inválido")
+    return k
+
+
+def publicacao_conferida(servidor: str, bloco: int, servico: str | None, rpc=None) -> dict:
+    """Baixa o arquivo do bloco, confere assinatura e chaves e, com um nó, a marca na cadeia."""
+    arq = _http(f"{servidor.rstrip('/')}/api/blocos/{bloco}")
+    marca = chaves.conferir_publicacao(arq, servico)
+    if rpc is not None:
+        ancora = arq.get("ancora") or {}
+        if not ancora.get("txid"):
+            raise SystemExit("a publicação ainda não tem marca na cadeia")
+        altura = achar_marca(rpc, ancora["txid"], marca, ancora.get("hash"))
+        if altura is None:
+            print("marca ainda não confirmada (na mempool)", file=sys.stderr)
+        elif altura < bloco:
+            raise SystemExit(f"marca confirmada no bloco {altura}, antes do bloco {bloco}: chave revelada cedo!")
+        else:
+            print(f"marca confirmada no bloco {altura}", file=sys.stderr)
+    return arq
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="cliente do cofrebtc")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("pedir")
+    p.add_argument("--servidor", required=True)
+    p.add_argument("--bloco", type=int, required=True)
+    p.add_argument("--forma", default="ln")
+
+    p = sub.add_parser("buscar")
+    p.add_argument("--servidor", required=True)
+    p.add_argument("id")
+    p.add_argument("-o", "--saida")
+
+    p = sub.add_parser("conferir-recibo")
+    p.add_argument("recibo")
+    p.add_argument("--servico", help="chave do serviço que você espera (x-only, hex)")
+
+    p = sub.add_parser("combinar")
+    p.add_argument("recibo")
+    p.add_argument("--segredo", default="segredo.txt")
+    p.add_argument("-o", "--saida")
+
+    p = sub.add_parser("selar")
+    p.add_argument("combinada")
+    p.add_argument("mensagem")
+    p.add_argument("--servico")
+    p.add_argument("-o", "--saida")
+
+    p = sub.add_parser("abrir")
+    p.add_argument("selo")
+    p.add_argument("--segredo", required=True)
+    p.add_argument("--servidor", required=True)
+    p.add_argument("--bitcoin-pasta", help="confere também a marca na cadeia (regtest)")
+
+    p = sub.add_parser("conferir-publicacao")
+    p.add_argument("--servidor", required=True)
+    p.add_argument("bloco", type=int)
+    p.add_argument("--servico")
+    p.add_argument("--bitcoin-pasta")
+
+    a = ap.parse_args(argv)
+    for f in (sys.stdout, sys.stderr):  # console do Windows não usa UTF-8 por padrão
+        if hasattr(f, "reconfigure") and (f.encoding or "").lower() != "utf-8":
+            f.reconfigure(encoding="utf-8")
+    rpc = None
+    if getattr(a, "bitcoin_pasta", None):
+        from .nos import BitcoinRPC
+        rpc = BitcoinRPC.da_pasta(a.bitcoin_pasta)
+
+    if a.cmd == "pedir":
+        _gravar(_http(f"{a.servidor.rstrip('/')}/api/pedidos", {"bloco": a.bloco, "forma": a.forma}), None)
+    elif a.cmd == "buscar":
+        ped = _http(f"{a.servidor.rstrip('/')}/api/pedidos/{a.id}")
+        if "recibo" not in ped:
+            raise SystemExit(f"ainda sem recibo (estado: {ped['estado']})")
+        chaves.conferir_recibo(ped["recibo"])
+        _gravar(ped["recibo"], a.saida)
+    elif a.cmd == "conferir-recibo":
+        r = _ler(a.recibo)
+        chaves.conferir_recibo(r, a.servico)
+        print(f"recibo válido: bloco {r['bloco']}, serviço {r['servico']}")
+    elif a.cmd == "combinar":
+        r = _ler(a.recibo)
+        chaves.conferir_recibo(r)
+        c = chaves.combinar(r, ler_segredo(a.segredo, criar=True))
+        _gravar(c.to_dict(), a.saida)
+    elif a.cmd == "selar":
+        c = chaves.Combinada.from_dict(_ler(a.combinada))
+        c.conferir(a.servico)  # recibo + prova de posse: sem chave trapaceira
+        s = selo.selar(c.total, a.mensagem.encode())
+        s["combinada"] = c.to_dict()
+        _gravar(s, a.saida)
+    elif a.cmd == "abrir":
+        s = _ler(a.selo)
+        c = chaves.Combinada.from_dict(s["combinada"])
+        c.conferir()
+        k_cliente = ler_segredo(a.segredo)
+        if secp.publica(k_cliente) != c.chave_cliente:
+            raise SystemExit("este segredo não é o da combinada")
+        arq = publicacao_conferida(a.servidor, c.recibo["bloco"], c.recibo["servico"], rpc)
+        k_n = chaves.privada_do_pedido(arq, c.recibo["pedido"])
+        if k_n is None:
+            raise SystemExit("o serviço não publicou a chave deste pedido: guarde o recibo como prova")
+        if secp.publica(k_n).hex() != c.recibo["chave_publica"]:
+            raise SystemExit("chave publicada não corresponde à do recibo")
+        sys.stdout.write(selo.abrir(s, chaves.privada_total(k_n, k_cliente)).decode() + "\n")
+    elif a.cmd == "conferir-publicacao":
+        arq = publicacao_conferida(a.servidor, a.bloco, a.servico, rpc)
+        print(f"publicação válida: bloco {arq['bloco']}, {len(arq['chaves'])} chave(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

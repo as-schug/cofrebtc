@@ -1,0 +1,151 @@
+"""Ciclo completo num nó regtest de verdade: servidor HTTP, pagamento on-chain e
+Lightning, recibo, selo, publicação no bloco escolhido e marca OP_RETURN.
+
+Só roda com um bitcoind em regtest (txindex não é obrigatório). Variáveis:
+    COFRE_BITCOIN_PASTA       pasta de dados do bitcoind (com o .cookie)
+    COFRE_CARTEIRA_PAGADORA   carteira com saldo que paga como cliente (padrão: pagadora)
+  Para Lightning (opcional), dois nós LND com canal pagador -> serviço:
+    COFRE_LND_PASTA, COFRE_LND_PORTA                    nó do serviço
+    COFRE_LND_PAGADOR_PASTA, COFRE_LND_PAGADOR_PORTA    nó do cliente
+"""
+import json
+import os
+import tempfile
+import threading
+import unittest
+import urllib.request
+from contextlib import redirect_stdout
+from http.server import ThreadingHTTPServer
+from io import StringIO
+from pathlib import Path
+
+from cofre import chaves, cliente
+from cofre.cadeia import CadeiaBitcoind, achar_marca
+from cofre.nos import BitcoinRPC, LndREST, btc_para_sats, garantir_carteira
+from cofre.pagamentos import Lightning, OnChain
+from cofre.servico import Cofre, conectar
+from cofre.servidor import criar_handler
+
+PASTA = os.environ.get("COFRE_BITCOIN_PASTA")
+try:
+    RPC = BitcoinRPC.da_pasta(PASTA) if PASTA else None
+    if RPC is not None and RPC.getblockchaininfo()["chain"] != "regtest":
+        RPC = None
+except Exception:  # noqa: BLE001
+    RPC = None
+
+
+def _lnd(pasta_var, porta_var):
+    pasta, porta = os.environ.get(pasta_var), os.environ.get(porta_var)
+    if not (RPC and pasta and porta):
+        return None
+    try:
+        c = LndREST.da_pasta(pasta, int(porta))
+        c.get("/v1/getinfo")
+        return c
+    except Exception:  # noqa: BLE001
+        return None
+
+
+LND_SERVICO = _lnd("COFRE_LND_PASTA", "COFRE_LND_PORTA")
+LND_PAGADOR = _lnd("COFRE_LND_PAGADOR_PASTA", "COFRE_LND_PAGADOR_PORTA")
+
+
+def _get(url):
+    with urllib.request.urlopen(url, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def _cli(*args):
+    saida = StringIO()
+    with redirect_stdout(saida):
+        cliente.main(list(args))
+    return saida.getvalue()
+
+
+@unittest.skipUnless(RPC, "sem bitcoind em regtest (defina COFRE_BITCOIN_PASTA)")
+class TestRegtest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.servico_w = garantir_carteira(RPC, "cofre-teste")
+        cls.pagador = garantir_carteira(RPC, os.environ.get("COFRE_CARTEIRA_PAGADORA", "pagadora"))
+        cls.minerar_para = cls.pagador.getnewaddress()
+        if btc_para_sats(cls.pagador.getbalance()) < 2 * 10**8:
+            RPC.generatetoaddress(101, cls.minerar_para)
+        if btc_para_sats(cls.servico_w.getbalance()) < 10**7:  # saldo para as marcas
+            cls.pagador.sendtoaddress(cls.servico_w.getnewaddress(), 1)
+            cls.minerar(1)
+        formas = {"onchain": OnChain(cls.servico_w)}
+        if LND_SERVICO and LND_PAGADOR:
+            formas["ln"] = Lightning(LND_SERVICO)
+        cls.cofre = Cofre(conectar(os.path.join(cls.tmp.name, "c.sqlite3")), os.urandom(32),
+                          CadeiaBitcoind(RPC, cls.servico_w), formas, 5000, margem_blocos=3)
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), criar_handler(cls.cofre, None))
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.url = f"http://127.0.0.1:{cls.srv.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        cls.cofre.db.close()
+        cls.tmp.cleanup()
+
+    @classmethod
+    def minerar(cls, n):
+        RPC.generatetoaddress(n, cls.minerar_para)
+
+    def _ciclo(self, forma, pagar):
+        d = Path(self.tmp.name) / forma
+        d.mkdir()
+        bloco = RPC.getblockcount() + 5
+        p = json.loads(_cli("pedir", "--servidor", self.url, "--bloco", str(bloco), "--forma", forma))
+        pagar(p["cobranca"])
+        self.minerar(1)  # confirma o on-chain; o Lightning já está pago
+        self.cofre.tick()
+        recibo_arq = str(d / "recibo.json")
+        _cli("buscar", "--servidor", self.url, p["id"], "-o", recibo_arq)
+        _cli("conferir-recibo", recibo_arq, "--servico", self.cofre.servico)
+
+        segredo = str(d / "segredo.txt")
+        _cli("combinar", recibo_arq, "--segredo", segredo, "-o", str(d / "combinada.json"))
+        _cli("selar", str(d / "combinada.json"), f"lance lacrado via {forma}", "-o", str(d / "selo.json"))
+
+        # Antes do bloco: sem publicação, e o selo não abre.
+        self.assertLess(RPC.getblockcount(), bloco)
+        self.assertEqual(self.cofre.tick(), [])
+        with self.assertRaises(SystemExit):
+            _cli("abrir", str(d / "selo.json"), "--segredo", segredo, "--servidor", self.url)
+
+        self.minerar(bloco - RPC.getblockcount())
+        self.assertEqual(self.cofre.tick(), [bloco])
+        self.minerar(1)  # confirma a marca
+        arq = _get(f"{self.url}/api/blocos/{bloco}")
+        self.assertGreater(achar_marca(RPC, arq["ancora"]["txid"], chaves.conferir_publicacao(arq),
+                                       arq["ancora"]["hash"]), bloco)
+        aberto = _cli("abrir", str(d / "selo.json"), "--segredo", segredo, "--servidor", self.url,
+                      "--bitcoin-pasta", PASTA)
+        self.assertEqual(aberto.strip(), f"lance lacrado via {forma}")
+        self.assertEqual(_get(f"{self.url}/api/pedidos/{p['id']}")["estado"], "publicado")
+
+    def test_ciclo_onchain(self):
+        def pagar(cobranca):
+            end, _, q = cobranca.removeprefix("bitcoin:").partition("?amount=")
+            self.pagador.sendtoaddress(end, q)
+        self._ciclo("onchain", pagar)
+
+    @unittest.skipUnless(LND_SERVICO and LND_PAGADOR, "sem os dois nós LND")
+    def test_ciclo_lightning(self):
+        def pagar(invoice):
+            final = {}
+            for upd in LND_PAGADOR.post_fluxo("/v2/router/send", {
+                    "payment_request": invoice, "timeout_seconds": 30, "fee_limit_sat": "100",
+                    "no_inflight_updates": True}):
+                final = upd
+            self.assertEqual(final.get("status"), "SUCCEEDED", final)
+        self._ciclo("ln", pagar)
+
+
+if __name__ == "__main__":
+    unittest.main()
