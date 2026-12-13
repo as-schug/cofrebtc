@@ -8,7 +8,7 @@ Fora da regtest (--rede signet, testnet4, test ou main) ele só sobe com
 
 API (JSON):
     GET  /api/info                    serviço, altura, preço, blocos permitidos
-    POST /api/pedidos                 {"bloco": N, "forma": "ln"|"onchain"|"simulado"}
+    POST /api/pedidos                 {"bloco": N, "forma": "ln"|"onchain"|"simulado", "na_cadeia": false}
     GET  /api/pedidos/<id>            estado; com o recibo depois de pago
     POST /api/pedidos/<id>/simular    marca como pago (só com --simular-pagamento)
     GET  /api/blocos                  últimas publicações
@@ -96,7 +96,8 @@ def criar_handler(cofre: Cofre, simulado: Simulado | None, rede: str = "regtest"
                     return self._json(413, {"erro": "corpo grande demais"})
                 corpo = json.loads(self.rfile.read(tamanho) or b"{}")
                 if caminho == "/api/pedidos":
-                    return self._json(201, cofre.criar_pedido(corpo.get("bloco"), corpo.get("forma", "ln")))
+                    return self._json(201, cofre.criar_pedido(corpo.get("bloco"), corpo.get("forma", "ln"),
+                                                              corpo.get("na_cadeia", False)))
                 if m := re.fullmatch(r"/api/pedidos/([0-9a-f]{32})/simular", caminho):
                     if simulado is None:
                         return self._json(403, {"erro": "servidor sem --simular-pagamento"})
@@ -158,6 +159,8 @@ def main(argv=None) -> int:
     ap.add_argument("--mestre", help="arquivo do segredo mestre (padrão: ao lado do banco)")
     ap.add_argument("--preco", type=int, default=1000, help="preço por chave, em sats")
     ap.add_argument("--margem", type=int, default=6, help="mínimo de blocos à frente")
+    ap.add_argument("--taxa-cadeia", type=int, default=2000,
+                    help="adicional, em sats, para gravar a chave na blockchain (0 desliga a opção)")
     ap.add_argument("--simular-pagamento", action="store_true", help="aceita pagamento simulado (demonstração)")
     ap.add_argument("--auto-minerar", type=float, default=0, help="minera 1 bloco a cada N segundos")
     ap.add_argument("--porta", type=int, default=8020)
@@ -186,7 +189,8 @@ def main(argv=None) -> int:
     Path(a.db).parent.mkdir(parents=True, exist_ok=True)
     mestre = carregar_mestre(Path(a.mestre) if a.mestre else Path(a.db).with_name("mestre.chave"))
     cadeia = CadeiaBitcoind(rpc, carteira, chave_do_servico(mestre))
-    cofre = Cofre(conectar(a.db), mestre, cadeia, formas, a.preco, margem_blocos=a.margem)
+    cofre = Cofre(conectar(a.db), mestre, cadeia, formas, a.preco, margem_blocos=a.margem,
+                  taxa_cadeia_sats=a.taxa_cadeia or None)
 
     parar = threading.Event()
     threading.Thread(target=laco, args=(cofre, parar), daemon=True).start()

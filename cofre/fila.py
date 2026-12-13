@@ -12,6 +12,11 @@ endereço sozinho, e só o serviço consegue gastar dele: nenhum elo é falsific
 Marca v2 (56 bytes):
     "CBK2" | id do serviço (8) | seq u32 | bloco u32 | quantidade u32 | resumo (32)
 A primeira transação da fila (seq 0, "início") tem bloco 0, quantidade 0 e resumo zerado.
+
+Marca de chave (52 bytes), para pedidos que pediram a chave gravada na blockchain:
+    "CBC2" | id do serviço (8) | seq u32 | bloco u32 | chave privada (32)
+Também é um elo da fila (gasta o fio), então só o serviço a grava. Não leva o número
+do pedido: quem tem o recibo calcula a chave pública e reconhece a sua.
 """
 from __future__ import annotations
 
@@ -23,6 +28,8 @@ from . import secp
 
 MAGICA = b"CBK2"
 TAM_MARCA = 56
+MAGICA_CHAVE = b"CBC2"
+TAM_MARCA_CHAVE = 52
 FIO_SATS = 1000  # valor do fio; acima do limite de "poeira" do taproot (330 sats)
 
 
@@ -55,6 +62,47 @@ class Marca:
         return self.seq == 0
 
 
+@dataclass(frozen=True)
+class MarcaChave:
+    servico_id: bytes
+    seq: int
+    bloco: int
+    privada: int
+
+    inicio = False
+
+    def codificar(self) -> bytes:
+        for n in (self.seq, self.bloco):
+            if not 0 <= n < 2**32:
+                raise ValueError("valor fora do intervalo uint32")
+        if len(self.servico_id) != 8 or not secp.privada_valida(self.privada):
+            raise ValueError("marca de chave inválida")
+        return (MAGICA_CHAVE + self.servico_id + self.seq.to_bytes(4, "big") + self.bloco.to_bytes(4, "big")
+                + self.privada.to_bytes(32, "big"))
+
+    @classmethod
+    def ler(cls, dados: bytes) -> "MarcaChave":
+        if len(dados) != TAM_MARCA_CHAVE or dados[:4] != MAGICA_CHAVE:
+            raise ValueError("não é uma marca CBC2")
+        k = int.from_bytes(dados[20:], "big")
+        if not secp.privada_valida(k):
+            raise ValueError("chave privada inválida na marca")
+        return cls(dados[4:12], int.from_bytes(dados[12:16], "big"), int.from_bytes(dados[16:20], "big"), k)
+
+    @property
+    def chave_publica(self) -> bytes:
+        return secp.publica(self.privada)
+
+
+def ler_marca(dados: bytes):
+    """Marca (publicação) ou MarcaChave, pela palavra mágica."""
+    if dados[:4] == MAGICA:
+        return Marca.ler(dados)
+    if dados[:4] == MAGICA_CHAVE:
+        return MarcaChave.ler(dados)
+    raise ValueError("não é uma marca do cofrebtc")
+
+
 def servico_id(servico_xonly: bytes) -> bytes:
     return servico_xonly[:8]
 
@@ -79,13 +127,13 @@ def dados_op_return(script_hex: str) -> Optional[bytes]:
     return bytes.fromhex(script_hex[4:])
 
 
-def marca_da_tx(tx: dict) -> Optional[Marca]:
-    """Primeira marca CBK2 válida entre as saídas de uma transação decodificada."""
+def marca_da_tx(tx: dict):
+    """Primeira marca do cofrebtc (CBK2 ou CBC2) entre as saídas de uma transação decodificada."""
     for o in tx["vout"]:
         dados = dados_op_return(o["scriptPubKey"]["hex"])
-        if dados and dados[:4] == MAGICA:
+        if dados and dados[:4] in (MAGICA, MAGICA_CHAVE):
             try:
-                return Marca.ler(dados)
+                return ler_marca(dados)
             except ValueError:
                 return None
     return None

@@ -143,6 +143,42 @@ class TestRegtest(unittest.TestCase):
             self.pagador.sendtoaddress(end, q)
         self._ciclo("onchain", pagar)
 
+    def test_chave_na_cadeia_abre_sem_o_site(self):
+        d = Path(self.tmp.name) / "na_cadeia"
+        d.mkdir()
+        bloco = RPC.getblockcount() + 4
+        p = json.loads(_cli("pedir", "--servidor", self.url, "--bloco", str(bloco), "--forma", "simulado",
+                            "--na-cadeia"))
+        self.assertEqual(p["sats"], 5000 + self.cofre.taxa_cadeia_sats)
+        self.simulado.pagar(self.cofre._linha(p["id"])["cobranca_id"], p["sats"])
+        recibo_arq = str(d / "recibo.json")
+        _cli("buscar", "--servidor", self.url, p["id"], "-o", recibo_arq)
+        self.assertTrue(json.loads(Path(recibo_arq).read_text(encoding="utf-8"))["na_cadeia"])
+        segredo = str(d / "segredo.txt")
+        _cli("combinar", recibo_arq, "--segredo", segredo, "-o", str(d / "combinada.json"))
+        _cli("selar", str(d / "combinada.json"), "aberto direto da blockchain", "-o", str(d / "selo.json"))
+
+        self.minerar(bloco - RPC.getblockcount())
+        self.assertEqual(self.cofre.tick(), [bloco])
+        self.minerar(1)
+        self.cofre.tick()
+        info = self.cofre.pedido(p["id"])["chave_na_cadeia"]
+        self.assertIsNotNone(info["altura"])
+        elo = conferir_elo(RPC, info["txid"], bytes.fromhex(self.cofre.servico))
+        self.assertIsInstance(elo.marca, fila.MarcaChave)
+
+        # Site fora do ar (porta sem servidor): a chave vem da blockchain.
+        aberto = _cli("abrir", str(d / "selo.json"), "--segredo", segredo, "--servidor", "http://127.0.0.1:9",
+                      "--bitcoin-pasta", PASTA)
+        self.assertEqual(aberto.strip(), "aberto direto da blockchain")
+
+        v = Vigia(RPC, self.cofre.servico, lambda b: None, desde=self.cofre.info()["fila"]["inicio_altura"])
+        v.vigiar_recibo(json.loads(Path(recibo_arq).read_text(encoding="utf-8")))
+        tipos = [e.tipo for e in v.passo()]
+        self.assertIn("chave_na_cadeia", tipos)
+        self.assertIn("recibo_ok", tipos)
+        self.assertNotIn("alerta_cadeia", tipos)
+
     def test_vigia(self):
         servico = bytes.fromhex(self.cofre.servico)
         # Pedido honesto.

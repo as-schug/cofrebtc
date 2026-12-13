@@ -101,7 +101,7 @@ class CadeiaBitcoind:
 @dataclass(frozen=True)
 class Elo:
     txid: str
-    marca: fila.Marca
+    marca: "fila.Marca | fila.MarcaChave"
     altura: Optional[int]          # None = ainda na mempool
     gasta: list[tuple[str, int]]   # entradas que gastam do endereço da fila
     fio: Optional[tuple[str, int]]  # saída 0, se for para o endereço da fila

@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import chaves, secp, selo
+from . import chaves, fila, secp, selo
 from .cadeia import conferir_elo
 from .nos import REDES, conectar_no
 
@@ -79,7 +79,7 @@ def publicacao_conferida(servidor: str, bloco: int, servico: str | None, rpc=Non
             raise SystemExit("a publicação ainda não tem marca na cadeia")
         elo = conferir_elo(rpc, ancora["txid"], bytes.fromhex(arq["servico"]), ancora.get("hash"))
         m = elo.marca
-        if (m.bloco, m.quantidade, m.resumo) != (bloco, len(arq["chaves"]), resumo):
+        if not isinstance(m, fila.Marca) or (m.bloco, m.quantidade, m.resumo) != (bloco, len(arq["chaves"]), resumo):
             raise SystemExit("a marca na cadeia não corresponde a este arquivo")
         if elo.altura is None:
             print(f"elo {m.seq} da fila ainda não confirmado (na mempool)", file=sys.stderr)
@@ -91,6 +91,21 @@ def publicacao_conferida(servidor: str, bloco: int, servico: str | None, rpc=Non
     return arq
 
 
+def chave_da_cadeia(rpc, chave_publica: bytes, desde: int) -> int | None:
+    """Procura, do bloco `desde` em diante, uma marca CBC2 com a chave privada desta pública.
+
+    Não precisa conferir quem gravou: se a privada corresponde à pública do recibo, ela
+    serve, venha de onde vier.
+    """
+    for h in range(desde, rpc.getblockcount() + 1):
+        for tx in rpc.getblock(rpc.getblockhash(h), 2)["tx"][1:]:
+            m = fila.marca_da_tx(tx)
+            if isinstance(m, fila.MarcaChave) and m.chave_publica == chave_publica:
+                print(f"chave lida da blockchain: bloco {h}, tx {tx['txid']}", file=sys.stderr)
+                return m.privada
+    return None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="cliente do cofrebtc")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -99,6 +114,8 @@ def main(argv=None) -> int:
     p.add_argument("--servidor", required=True)
     p.add_argument("--bloco", type=int, required=True)
     p.add_argument("--forma", default="ln")
+    p.add_argument("--na-cadeia", action="store_true",
+                   help="paga o adicional para a chave também ser gravada na blockchain (permanente)")
 
     p = sub.add_parser("buscar")
     p.add_argument("--servidor", required=True)
@@ -145,7 +162,8 @@ def main(argv=None) -> int:
         rpc = conectar_no(a.bitcoin_pasta, a.rede, a.rpc_porta)
 
     if a.cmd == "pedir":
-        _gravar(_http(f"{a.servidor.rstrip('/')}/api/pedidos", {"bloco": a.bloco, "forma": a.forma}), None)
+        _gravar(_http(f"{a.servidor.rstrip('/')}/api/pedidos",
+                      {"bloco": a.bloco, "forma": a.forma, "na_cadeia": a.na_cadeia}), None)
     elif a.cmd == "buscar":
         ped = _http(f"{a.servidor.rstrip('/')}/api/pedidos/{a.id}")
         if "recibo" not in ped:
@@ -174,10 +192,20 @@ def main(argv=None) -> int:
         k_cliente = ler_segredo(a.segredo)
         if secp.publica(k_cliente) != c.chave_cliente:
             raise SystemExit("este segredo não é o da combinada")
-        arq = publicacao_conferida(a.servidor, c.recibo["bloco"], c.recibo["servico"], rpc)
-        k_n = chaves.privada_do_pedido(arq, c.recibo["pedido"])
+        k_n, motivo = None, ""
+        try:
+            arq = publicacao_conferida(a.servidor, c.recibo["bloco"], c.recibo["servico"], rpc)
+            k_n = chaves.privada_do_pedido(arq, c.recibo["pedido"])
+            if k_n is None:
+                motivo = "o serviço não publicou a chave deste pedido no arquivo"
+        except (SystemExit, OSError) as e:
+            motivo = f"arquivo do serviço indisponível ({e})"
+        if k_n is None and rpc is not None and c.recibo.get("na_cadeia"):
+            print(f"{motivo}; procurando a chave na blockchain", file=sys.stderr)
+            k_n = chave_da_cadeia(rpc, bytes.fromhex(c.recibo["chave_publica"]), c.recibo["bloco"] + 1)
         if k_n is None:
-            raise SystemExit("o serviço não publicou a chave deste pedido: guarde o recibo como prova")
+            dica = "" if rpc is not None or not c.recibo.get("na_cadeia") else                 " (com --bitcoin-pasta eu procuro a chave na blockchain)"
+            raise SystemExit(f"{motivo}{dica}: guarde o recibo como prova")
         if secp.publica(k_n).hex() != c.recibo["chave_publica"]:
             raise SystemExit("chave publicada não corresponde à do recibo")
         sys.stdout.write(selo.abrir(s, chaves.privada_total(k_n, k_cliente)).decode() + "\n")

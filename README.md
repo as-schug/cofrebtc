@@ -34,7 +34,9 @@ e abrir tudo sozinho fingindo depender do serviço. É o "ataque da chave trapac
    cobrança.
 2. **Recibo.** Pago antes do bloco N, o cliente recebe:
    - a chave pública do seu pedido;
-   - uma assinatura Schnorr (BIP340) do serviço sobre `(serviço, N, pedido, chave)`.
+   - uma assinatura Schnorr (BIP340) do serviço sobre `(serviço, N, pedido, chave, na_cadeia)`.
+     O campo `na_cadeia` diz se o serviço prometeu gravar a chave na blockchain (abaixo).
+     Recibos da versão 1, sem esse campo, continuam válidos.
 
    Se a chave não aparecer, o recibo é a prova pública do calote.
 3. **Publicação.** Quando o bloco N existe, o serviço:
@@ -43,7 +45,9 @@ e abrir tudo sozinho fingindo depender do serviço. É o "ataque da chave trapac
 
    A marca prova quando o arquivo existia e que ele não foi trocado depois. Ela não prova que a
    chave ficou em segredo até lá.
-4. **Pagou tarde?** Se o pagamento chega quando o bloco N já existe, o pedido fica `pago_tarde`:
+4. **Chave na blockchain (opcional).** Se o pedido marcou essa opção, a chave privada também é
+   gravada num elo próprio da fila (abaixo), logo depois da publicação.
+5. **Pagou tarde?** Se o pagamento chega quando o bloco N já existe, o pedido fica `pago_tarde`:
    não há recibo (a chave pode já ter saído) e o reembolso é manual.
 
 ### A fila de publicações
@@ -69,6 +73,27 @@ A marca v2, no OP_RETURN de cada elo, tem 56 bytes:
   de cada serviço.
 - O **seq** numera os elos: 0 no início, depois 1, 2, 3...
 
+### Chave gravada na blockchain (opção de quem pede)
+
+Por padrão, a chave privada fica só no arquivo do site, e a blockchain guarda o resumo. Quem
+quiser não depender do site paga um adicional (`--taxa-cadeia`, padrão 2.000 sats) e a chave
+também vai para a blockchain, num elo próprio da fila:
+
+```
+"CBC2" | id do serviço (8) | seq (4) | bloco (4) | chave privada (32)      = 52 bytes
+```
+
+- **Autenticidade:** é um elo da fila, gasta o fio anterior, então só o serviço o grava.
+- **Sem número do pedido:** quem tem o recibo calcula a chave pública e reconhece a sua. A
+  blockchain não diz de qual pedido é.
+- **Compatibilidade:** cabe no limite tradicional de 80 bytes do OP_RETURN e não depende da regra
+  nova do Bitcoin Core v30, que aceita OP_RETURN maiores.
+- **Custo:** uma transação por chave, por isso a opção é paga à parte.
+- **Permanente:** a chave fica para sempre na blockchain. Por isso é escolha de quem pede.
+
+Com `--bitcoin-pasta`, o `abrir` do cliente procura a chave na blockchain quando o site não
+responde ou o arquivo não traz a chave.
+
 O elo é gravado no banco **antes** de ser transmitido. Se o serviço cair no meio, ele
 retransmite o mesmo elo, em vez de criar outro que gaste o mesmo fio.
 
@@ -77,7 +102,8 @@ retransmite o mesmo elo, em vez de criar outro que gaste o mesmo fio.
 Um programa que qualquer um pode rodar com o próprio nó, sem confiar no serviço:
 
 ```
-python -m cofre.vigia --servidor http://127.0.0.1:8020 --bitcoin-pasta <datadir>     --servico <chave do serviço> --recibo recibo.json --estado vigia.json
+python -m cofre.vigia --servidor http://127.0.0.1:8020 --bitcoin-pasta <datadir> \
+    --servico <chave do serviço> --recibo recibo.json --estado vigia.json
 ```
 
 Bloco a bloco, ele segue a corrente a partir do início. Avisa com `[ALERTA]` quando:
@@ -87,10 +113,13 @@ Bloco a bloco, ele segue a corrente a partir do início. Avisa com `[ALERTA]` qu
 | `alerta_cedo` | o elo foi gravado **no bloco prometido ou antes**: a chave saiu antes da hora |
 | `alerta_arquivo` | o arquivo do bloco não pode ser baixado, ou não bate com a marca (assinatura, chaves ou resumo) |
 | `alerta_calote` | um recibo vigiado: o bloco passou (mais `--tolerancia`) sem a chave, ou a publicação saiu sem ela |
+| `alerta_cadeia` | um recibo vigiado prometia a chave na blockchain, e ela não foi gravada até o bloco prometido mais `--tolerancia` |
 | `alerta_falsa` | uma marca com o id do serviço **fora** da fila: falsificação, ignorada |
 | `alerta_fila` | o fio foi gasto sem marca válida, ou um elo não deixou fio: a corrente quebrou |
 
 Detalhes:
+- Chaves gravadas na blockchain aparecem como `chave_na_cadeia`. Elas confirmam o recibo mesmo
+  que o site esteja fora do ar.
 - O estado do vigia fica num arquivo JSON, então ele continua de onde parou.
 - `--espelho` acrescenta outras fontes para baixar os arquivos.
 - `--atraso N` só olha blocos com N confirmações. O vigia ainda não trata reorganizações da
@@ -120,13 +149,14 @@ python -m cofre.servidor --bitcoin-pasta <datadir-regtest> --preco 1000 --simula
 Abra http://127.0.0.1:8020.
 
 - `--lnd-pasta <pasta> --lnd-porta 8081` ativa Lightning.
+- `--taxa-cadeia 2000` é o adicional para gravar a chave na blockchain; `0` desliga a opção.
 - On-chain fica sempre ativo: usa a carteira `--carteira` (padrão `cofre`), que também precisa de
   saldo para pagar as marcas.
 
 Do lado do cliente:
 
 ```
-python -m cofre.cliente pedir --servidor http://127.0.0.1:8020 --bloco 1800 --forma ln
+python -m cofre.cliente pedir --servidor http://127.0.0.1:8020 --bloco 1800 --forma ln [--na-cadeia]
 python -m cofre.cliente buscar --servidor http://127.0.0.1:8020 <id> -o recibo.json
 python -m cofre.cliente combinar recibo.json --segredo segredo.txt -o combinada.json
 python -m cofre.cliente selar combinada.json "meu lance: 42" -o selo.json
@@ -163,12 +193,12 @@ As três ferramentas (servidor, cliente e vigia) aceitam a opção `--rede`, com
 | Método | Caminho | O que faz |
 |---|---|---|
 | GET | `/api/info` | chave do serviço, altura, preço, blocos permitidos |
-| POST | `/api/pedidos` | `{"bloco": N, "forma": "ln" \| "onchain" \| "simulado"}` |
+| POST | `/api/pedidos` | `{"bloco": N, "forma": "ln" \| "onchain" \| "simulado", "na_cadeia": false}` |
 | GET | `/api/pedidos/<id>` | estado; o recibo depois de pago |
 | POST | `/api/pedidos/<id>/simular` | marca como pago (só com `--simular-pagamento`) |
 | GET | `/api/blocos` | últimas publicações |
-| GET | `/api/blocos/<N>` | arquivo com as chaves privadas do bloco N e a âncora (txid, seq, bloco) |
-| GET | `/api/fila` | elos da fila (seq, bloco prometido, txid, altura) |
+| GET | `/api/blocos/<N>` | arquivo com as chaves privadas do bloco N, a âncora (txid, seq, bloco) e os elos das chaves gravadas na blockchain |
+| GET | `/api/fila` | elos da fila (seq, tipo, bloco prometido, txid, altura) |
 
 ## Testes
 

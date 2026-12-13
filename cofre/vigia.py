@@ -9,8 +9,10 @@ Bloco a bloco, ele:
     prometido (antes = chave revelada cedo);
   - baixa o arquivo do bloco (do servidor ou de espelhos) e confere assinatura,
     chaves e resumo contra a marca;
-  - para os recibos que você pediu para vigiar, avisa quando a chave sai ou quando o
-    bloco passou sem ela (calote);
+  - lê as chaves gravadas na própria blockchain (elos CBC2), para quem pediu essa opção;
+  - para os recibos que você pediu para vigiar, avisa quando a chave sai (no arquivo ou
+    na blockchain), quando o bloco passou sem ela (calote) e quando a chave prometida na
+    blockchain não foi gravada;
   - avisa de marcas com o id do serviço que não fazem parte da fila (falsificações).
 
 Precisa de um bitcoind (v25+) que responda getblock com verbosidade 3. Não trata
@@ -36,7 +38,8 @@ from .nos import BitcoinRPC, conectar_no
 
 @dataclass
 class Evento:
-    tipo: str   # elo, arquivo_ok, recibo_ok | alerta_cedo, alerta_arquivo, alerta_calote, alerta_falsa, alerta_fila
+    tipo: str   # elo, chave_na_cadeia, arquivo_ok, recibo_ok |
+    #             alerta_cedo, alerta_arquivo, alerta_calote, alerta_cadeia, alerta_falsa, alerta_fila
     texto: str
     dados: dict = field(default_factory=dict)
 
@@ -47,7 +50,7 @@ class Evento:
 
 def _estado_novo(servico: str, altura: int) -> dict:
     return {"servico": servico, "altura": altura, "seq": -1, "fio": None, "quebrada": False,
-            "elos": [], "pendentes": [], "recibos": {}}
+            "elos": [], "pendentes": [], "recibos": {}, "chaves_cadeia": {}}
 
 
 class Vigia:
@@ -65,6 +68,7 @@ class Vigia:
         self.e = estado or _estado_novo(servico, desde - 1)
         if self.e["servico"] != servico:
             raise ValueError("o estado gravado é de outro serviço")
+        self.e.setdefault("chaves_cadeia", {})  # estados gravados por versões anteriores
 
     # ---------- recibos ----------
 
@@ -72,7 +76,9 @@ class Vigia:
         chaves.conferir_recibo(recibo, self.servico)
         self.e["recibos"].setdefault(recibo["pedido"], {"bloco": recibo["bloco"],
                                                         "chave_publica": recibo["chave_publica"],
-                                                        "estado": "esperando"})
+                                                        "estado": "esperando",
+                                                        "na_cadeia": bool(recibo.get("na_cadeia")),
+                                                        "cadeia": None})
 
     # ---------- passo ----------
 
@@ -85,6 +91,7 @@ class Vigia:
             for tx in bloco["tx"][1:]:  # a primeira é a coinbase
                 self._olhar(tx, h, ev)
             self.e["altura"] = h
+        self._recibos_pela_cadeia(ev)
         self._conferir_arquivos(ev)
         self._calotes(topo, ev)
         return ev
@@ -114,6 +121,9 @@ class Vigia:
         m = elo.marca
         self.e["seq"] = m.seq
         self.e["fio"] = list(elo.fio) if elo.fio else None
+        if isinstance(m, fila.MarcaChave):
+            self._aceitar_chave(elo, ev)
+            return
         reg = {"seq": m.seq, "bloco": m.bloco, "quantidade": m.quantidade, "resumo": m.resumo.hex(),
                "txid": elo.txid, "altura": elo.altura}
         self.e["elos"] = (self.e["elos"] + [reg])[-500:]
@@ -129,6 +139,39 @@ class Vigia:
         if elo.fio is None:
             self.e["quebrada"] = True
             ev.append(Evento("alerta_fila", f"elo {m.seq} não deixou fio na saída 0: fila encerrada", reg))
+
+    def _aceitar_chave(self, elo, ev: list[Evento]) -> None:
+        m = elo.marca
+        pub = m.chave_publica.hex()
+        reg = {"seq": m.seq, "bloco": m.bloco, "tipo": "chave", "chave_publica": pub,
+               "txid": elo.txid, "altura": elo.altura}
+        self.e["elos"] = (self.e["elos"] + [reg])[-500:]
+        self.e["chaves_cadeia"][pub] = reg
+        ev.append(Evento("chave_na_cadeia", f"elo {m.seq}: chave do bloco {m.bloco} gravada na blockchain "
+                                            f"no bloco {elo.altura}", reg))
+        if elo.altura <= m.bloco:
+            ev.append(Evento("alerta_cedo", f"chave do bloco {m.bloco} gravada no bloco {elo.altura}: "
+                                            "revelada ANTES da hora", reg))
+        if elo.fio is None:
+            self.e["quebrada"] = True
+            ev.append(Evento("alerta_fila", f"elo {m.seq} não deixou fio na saída 0: fila encerrada", reg))
+
+    def _recibos_pela_cadeia(self, ev: list[Evento]) -> None:
+        """Recibos cuja chave apareceu gravada na blockchain (não depende do arquivo do site)."""
+        for pedido, r in self.e["recibos"].items():
+            if r.get("cadeia") == "ok":
+                continue
+            reg = self.e["chaves_cadeia"].get(r["chave_publica"])
+            if reg is None:
+                continue
+            atrasada = r.get("cadeia") == "faltando"
+            r["cadeia"] = "ok"
+            if r["estado"] != "ok" or atrasada:
+                tarde = r["estado"] == "calote" or atrasada
+                r["estado"] = "ok"
+                ev.append(Evento("recibo_ok", f"pedido {pedido[:8]}…: chave lida da blockchain (elo {reg['seq']}, "
+                                              f"bloco {reg['altura']})" + (" (com atraso)" if tarde else ""),
+                                 {"pedido": pedido, "bloco": r["bloco"], "seq": reg["seq"]}))
 
     def _conferir_arquivos(self, ev: list[Evento]) -> None:
         restantes = []
@@ -176,6 +219,11 @@ class Vigia:
 
     def _calotes(self, topo: int, ev: list[Evento]) -> None:
         for pedido, r in self.e["recibos"].items():
+            if r.get("na_cadeia") and r.get("cadeia") is None and topo >= r["bloco"] + self.tolerancia:
+                r["cadeia"] = "faltando"
+                ev.append(Evento("alerta_cadeia", f"pedido {pedido[:8]}…: o recibo promete a chave gravada na "
+                                                  f"blockchain e ela não apareceu até o bloco {topo}",
+                                 {"pedido": pedido, "bloco": r["bloco"]}))
             if r["estado"] == "esperando" and topo >= r["bloco"] + self.tolerancia:
                 r["estado"] = "calote"
                 ev.append(Evento("alerta_calote", f"pedido {pedido[:8]}…: bloco {r['bloco']} passou há "

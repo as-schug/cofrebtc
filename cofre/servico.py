@@ -37,7 +37,9 @@ CREATE TABLE IF NOT EXISTS pedidos (
     estado TEXT NOT NULL,
     criado INTEGER NOT NULL,
     expira INTEGER NOT NULL,
-    pago_em INTEGER
+    pago_em INTEGER,
+    na_cadeia INTEGER NOT NULL DEFAULT 0,
+    elo_chave INTEGER
 );
 CREATE INDEX IF NOT EXISTS pedidos_bloco ON pedidos (bloco, estado);
 CREATE TABLE IF NOT EXISTS publicacoes (
@@ -55,7 +57,8 @@ CREATE TABLE IF NOT EXISTS fila (
     vout INTEGER NOT NULL,
     hex TEXT NOT NULL,
     altura INTEGER,
-    criado INTEGER NOT NULL
+    criado INTEGER NOT NULL,
+    tipo TEXT NOT NULL DEFAULT 'publicacao'
 );
 """
 
@@ -84,6 +87,13 @@ def conectar(caminho: str) -> sqlite3.Connection:
     db = sqlite3.connect(caminho, check_same_thread=False)
     db.row_factory = sqlite3.Row
     db.executescript(ESQUEMA)
+    # Bancos criados por versões anteriores: acrescenta as colunas novas.
+    for tabela, coluna, tipo in (("pedidos", "na_cadeia", "INTEGER NOT NULL DEFAULT 0"),
+                                 ("pedidos", "elo_chave", "INTEGER"),
+                                 ("fila", "tipo", "TEXT NOT NULL DEFAULT 'publicacao'")):
+        if coluna not in {r[1] for r in db.execute(f"PRAGMA table_info({tabela})")}:
+            db.execute(f"ALTER TABLE {tabela} ADD COLUMN {coluna} {tipo}")
+    db.commit()
     return db
 
 
@@ -91,6 +101,7 @@ class Cofre:
     def __init__(self, db: sqlite3.Connection, mestre: bytes, cadeia: Cadeia,
                  formas: Mapping[str, FormaDePagamento], preco_sats: int,
                  margem_blocos: int = 6, horizonte_blocos: int = 52_560, validade_s: int = 3600,
+                 taxa_cadeia_sats: Optional[int] = 2000,
                  relogio: Callable[[], float] = time.time) -> None:
         if preco_sats <= 0:
             raise ValueError("o preço deve ser positivo")
@@ -102,6 +113,7 @@ class Cofre:
         self.margem_blocos = margem_blocos        # bloco N precisa estar pelo menos isso à frente
         self.horizonte_blocos = horizonte_blocos  # e no máximo isso (52.560 ≈ 1 ano)
         self.validade_s = validade_s
+        self.taxa_cadeia_sats = taxa_cadeia_sats  # adicional para gravar a chave na cadeia; None = sem a opção
         self.relogio = relogio
         self._xonly = chaves.secp.xonly(chaves.chave_do_servico(mestre))
         self.servico = self._xonly.hex()
@@ -114,7 +126,7 @@ class Cofre:
         return {"servico": self.servico, "altura": altura, "preco_sats": self.preco_sats,
                 "formas": sorted(self.formas), "bloco_minimo": altura + self.margem_blocos,
                 "bloco_maximo": altura + self.horizonte_blocos, "versao": chaves.VERSAO,
-                "fila": self._info_fila()}
+                "taxa_cadeia_sats": self.taxa_cadeia_sats, "fila": self._info_fila()}
 
     def _info_fila(self) -> dict:
         d = {"endereco": self.cadeia.endereco_fila(), "script": fila.script_fila(self._xonly)}
@@ -132,9 +144,13 @@ class Cofre:
 
     def _publico(self, row: sqlite3.Row) -> dict:
         d = {"id": row["id"], "bloco": row["bloco"], "forma": row["forma"], "cobranca": row["cobranca"],
-             "sats": row["sats"], "estado": row["estado"], "expira": row["expira"]}
+             "sats": row["sats"], "estado": row["estado"], "expira": row["expira"],
+             "na_cadeia": bool(row["na_cadeia"])}
         if row["estado"] in ("pago", "publicado"):
-            d["recibo"] = chaves.recibo(self.mestre, row["bloco"], bytes.fromhex(row["id"]))
+            d["recibo"] = chaves.recibo(self.mestre, row["bloco"], bytes.fromhex(row["id"]), bool(row["na_cadeia"]))
+        if row["elo_chave"] is not None:
+            elo = self.db.execute("SELECT seq, txid, altura FROM fila WHERE seq = ?", (row["elo_chave"],)).fetchone()
+            d["chave_na_cadeia"] = {"seq": elo["seq"], "txid": elo["txid"], "altura": elo["altura"]}
         if row["estado"] == "publicado":
             d["publicacao"] = f"/api/blocos/{row['bloco']}"
         if row["estado"] == "pago_tarde":
@@ -148,22 +164,27 @@ class Cofre:
 
     # ---------- pedidos ----------
 
-    def criar_pedido(self, bloco: int, forma: str) -> dict:
+    def criar_pedido(self, bloco: int, forma: str, na_cadeia: bool = False) -> dict:
         if forma not in self.formas:
             raise ErroPedido(f"forma de pagamento desconhecida: {forma}")
+        if not isinstance(na_cadeia, bool):
+            raise ErroPedido("na_cadeia deve ser true ou false")
+        if na_cadeia and self.taxa_cadeia_sats is None:
+            raise ErroPedido("este serviço não oferece gravar a chave na blockchain")
+        sats = self.preco_sats + (self.taxa_cadeia_sats if na_cadeia else 0)
         altura = self.cadeia.altura()
         if not isinstance(bloco, int) or bloco < altura + self.margem_blocos:
             raise ErroPedido(f"o bloco precisa ser pelo menos {altura + self.margem_blocos}")
         if bloco > altura + self.horizonte_blocos:
             raise ErroPedido(f"o bloco pode ser no máximo {altura + self.horizonte_blocos}")
         pid = secrets.token_bytes(chaves.TAM_ID).hex()
-        cob = self.formas[forma].cobrar(self.preco_sats, f"cofrebtc bloco {bloco} pedido {pid[:8]}",
-                                        self.validade_s)
+        cob = self.formas[forma].cobrar(sats, f"cofrebtc bloco {bloco} pedido {pid[:8]}", self.validade_s)
         agora = int(self.relogio())
         with self._trava:
-            self.db.execute("INSERT INTO pedidos (id, bloco, forma, cobranca_id, cobranca, sats, estado, criado, expira)"
-                            " VALUES (?, ?, ?, ?, ?, ?, 'aguardando', ?, ?)",
-                            (pid, bloco, forma, cob.id, cob.texto, self.preco_sats, agora, agora + self.validade_s))
+            self.db.execute("INSERT INTO pedidos (id, bloco, forma, cobranca_id, cobranca, sats, estado, criado, expira,"
+                            " na_cadeia) VALUES (?, ?, ?, ?, ?, ?, 'aguardando', ?, ?, ?)",
+                            (pid, bloco, forma, cob.id, cob.texto, sats, agora, agora + self.validade_s,
+                             int(na_cadeia)))
             self.db.commit()
             return self._publico(self._linha(pid))
 
@@ -201,7 +222,22 @@ class Cofre:
                 feitos.append(bloco)
             for row in self.db.execute("SELECT bloco, arquivo FROM publicacoes WHERE txid IS NULL").fetchall():
                 self._ancorar(row["bloco"], json.loads(row["arquivo"]))
+            self._gravar_chaves()
             return feitos
+
+    def _gravar_chaves(self) -> None:
+        """Um elo CBC2 por chave de pedido que pediu a gravação, depois do elo da publicação."""
+        for row in self.db.execute(
+                "SELECT p.id, p.bloco FROM pedidos p JOIN publicacoes b ON b.bloco = p.bloco"
+                " WHERE p.estado = 'publicado' AND p.na_cadeia = 1 AND p.elo_chave IS NULL"
+                " AND b.txid IS NOT NULL ORDER BY p.bloco, p.id").fetchall():
+            ultimo = self._ultimo_elo()
+            k = chaves.chave_privada(self.mestre, row["bloco"], bytes.fromhex(row["id"]))
+            marca = fila.MarcaChave(fila.servico_id(self._xonly), ultimo["seq"] + 1, row["bloco"], k)
+            if not self._novo_elo(marca, (ultimo["txid"], ultimo["vout"]), "chave"):
+                return  # sem saldo ou nó fora do ar: continua no próximo tick
+            self.db.execute("UPDATE pedidos SET elo_chave = ? WHERE id = ?", (marca.seq, row["id"]))
+            self.db.commit()
 
     def _publicar(self, bloco: int) -> None:
         if self.db.execute("SELECT 1 FROM publicacoes WHERE bloco = ?", (bloco,)).fetchone():
@@ -226,15 +262,15 @@ class Cofre:
     def _ultimo_elo(self) -> Optional[sqlite3.Row]:
         return self.db.execute("SELECT * FROM fila ORDER BY seq DESC LIMIT 1").fetchone()
 
-    def _novo_elo(self, marca: fila.Marca, fio: Optional[tuple[str, int]]) -> Optional[str]:
+    def _novo_elo(self, marca, fio: Optional[tuple[str, int]], tipo: str = "publicacao") -> Optional[str]:
         """Monta e assina o elo, grava ANTES de transmitir (se cair no meio, o próximo tick
         retransmite o mesmo elo em vez de criar um segundo que gaste o mesmo fio)."""
         try:
             hex_tx, txid, vout = self.cadeia.montar(marca.codificar(), fio)
         except Exception:  # noqa: BLE001 — sem saldo, nó fora do ar...: tenta no próximo tick
             return None
-        self.db.execute("INSERT INTO fila (seq, bloco, txid, vout, hex, criado) VALUES (?, ?, ?, ?, ?, ?)",
-                        (marca.seq, marca.bloco, txid, vout, hex_tx, int(self.relogio())))
+        self.db.execute("INSERT INTO fila (seq, bloco, txid, vout, hex, criado, tipo) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (marca.seq, marca.bloco, txid, vout, hex_tx, int(self.relogio()), tipo))
         self.db.commit()
         self._transmitir(hex_tx)
         return txid
@@ -277,6 +313,11 @@ class Cofre:
             seq = self.db.execute("SELECT seq FROM fila WHERE txid = ?", (row["txid"],)).fetchone()
             d["ancora"] = {"txid": row["txid"], "seq": seq[0] if seq else None,
                            **(self._bloco_da_tx(row["txid"]) or {})}
+            # Fora do conteúdo assinado: onde estão as chaves que também foram para a cadeia.
+            d["chaves_na_cadeia"] = [
+                {"pedido": r["id"], "seq": r["seq"], "txid": r["txid"]}
+                for r in self.db.execute("SELECT p.id, f.seq, f.txid FROM pedidos p JOIN fila f ON f.seq = p.elo_chave"
+                                         " WHERE p.bloco = ? ORDER BY f.seq", (bloco,))]
             return d
 
     def _bloco_da_tx(self, txid: Optional[str]) -> Optional[dict]:
@@ -289,7 +330,8 @@ class Cofre:
 
     def elos(self) -> list[dict]:
         with self._trava:
-            return [{"seq": r["seq"], "bloco": r["bloco"], "txid": r["txid"], "altura": r["altura"]}
+            return [{"seq": r["seq"], "bloco": r["bloco"], "txid": r["txid"], "altura": r["altura"],
+                     "tipo": "inicio" if r["seq"] == 0 else r["tipo"]}
                     for r in self.db.execute("SELECT * FROM fila ORDER BY seq DESC LIMIT 100")]
 
     def publicacoes(self) -> list[dict]:

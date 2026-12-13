@@ -44,12 +44,20 @@
       <div><label for="forma">Pagar com</label><select id="forma"></select></div>
       <button id="pedir">Pedir</button>
     </div>
+    <div id="opcao-cadeia" hidden style="margin-top:14px">
+      <label style="display:flex;gap:8px;align-items:flex-start;color:var(--texto);font-size:15px">
+        <input type="checkbox" id="na-cadeia" style="margin-top:4px">
+        <span>Gravar a chave também na blockchain (<b id="taxa-cadeia"></b> sats a mais).
+          <span style="color:var(--suave)">Assim ela pode ser lida mesmo que este site saia do ar. A gravação é
+          <b>permanente</b>: a chave fica para sempre na blockchain.</span></span>
+      </label>
+    </div>
     <p id="erro" class="erro"></p>
   </section>
 
   <section id="cartao-pedido" hidden>
     <h2>Seu pedido</h2>
-    <p>Estado: <span id="estado" class="estado"></span> · revela no bloco <b id="p-bloco"></b></p>
+    <p>Estado: <span id="estado" class="estado"></span> · revela no bloco <b id="p-bloco"></b><span id="p-cadeia"></span></p>
     <div id="cobranca-caixa">
       <label>Cobrança</label>
       <pre id="cobranca"></pre>
@@ -86,6 +94,10 @@ const NOMES = { ln: "Lightning", onchain: "On-chain", simulado: "Simulado" };
 async function carregarInfo() {
   info = await api("/api/info");
   $("info").textContent = `Altura atual: ${info.altura} · preço: ${info.preco_sats.toLocaleString("pt-BR")} sats · escolha um bloco entre ${info.bloco_minimo} e ${info.bloco_maximo}.`;
+  if (info.taxa_cadeia_sats) {
+    $("opcao-cadeia").hidden = false;
+    $("taxa-cadeia").textContent = info.taxa_cadeia_sats.toLocaleString("pt-BR");
+  }
   const sel = $("forma");
   if (!sel.options.length) {
     for (const f of info.formas) sel.add(new Option(NOMES[f] || f, f));
@@ -99,6 +111,9 @@ function mostrar(p) {
   $("estado").textContent = p.estado.replace("_", " ");
   $("estado").className = "estado " + p.estado;
   $("p-bloco").textContent = p.bloco;
+  $("p-cadeia").textContent = !p.na_cadeia ? "" : p.chave_na_cadeia
+    ? ` · chave gravada na blockchain (elo ${p.chave_na_cadeia.seq}${p.chave_na_cadeia.altura ? ", bloco " + p.chave_na_cadeia.altura : ", aguardando confirmação"})`
+    : " · a chave também será gravada na blockchain";
   $("cobranca").textContent = p.cobranca;
   $("cobranca-caixa").hidden = !!p.recibo;
   $("simular").hidden = !(info && info.simulado && p.forma === "simulado" && p.estado === "aguardando");
@@ -139,7 +154,7 @@ async function carregarPublicacoes() {
 $("pedir").onclick = async () => {
   $("erro").textContent = "";
   try {
-    const p = await api("/api/pedidos", { bloco: parseInt($("bloco").value, 10), forma: $("forma").value });
+    const p = await api("/api/pedidos", { bloco: parseInt($("bloco").value, 10), forma: $("forma").value, na_cadeia: $("na-cadeia").checked });
     pedidoId = p.id; localStorage.setItem("cofre-pedido", p.id); mostrar(p);
   } catch (e) { $("erro").textContent = e.message; }
 };

@@ -1,4 +1,6 @@
 import json
+import os
+import tempfile
 import unittest
 
 from cofre import chaves, fila, secp
@@ -38,7 +40,7 @@ class CadeiaFalsa:
         return None
 
     def marcas(self):
-        return [fila.Marca.ler(m) for m, _ in self.elos]
+        return [fila.ler_marca(m) for m, _ in self.elos]
 
 
 class Relogio:
@@ -158,6 +160,54 @@ class TestCofre(unittest.TestCase):
         self.cofre.formas.pop("simulado")  # reiniciado sem essa forma de pagamento
         self.cofre.tick()
         self.assertEqual(self.cofre.pedido(p["id"])["estado"], "aguardando")
+
+    def test_chave_gravada_na_cadeia_a_pedido(self):
+        com = self.cofre.criar_pedido(110, "simulado", na_cadeia=True)
+        sem = self.cofre.criar_pedido(110, "simulado")
+        self.assertEqual((com["sats"], sem["sats"]), (3000, 1000))  # preço + adicional
+        self.pagar(com)
+        self.pagar(sem)
+        self.cofre.tick()
+        r = self.cofre.pedido(com["id"])["recibo"]
+        self.assertTrue(r["na_cadeia"])
+        self.assertFalse(self.cofre.pedido(sem["id"])["recibo"]["na_cadeia"])
+        self.cadeia._altura = 110
+        self.cofre.tick()
+        marcas = self.cadeia.marcas()
+        self.assertEqual([type(m).__name__ for m in marcas], ["Marca", "Marca", "MarcaChave"])
+        chave = marcas[2]
+        self.assertEqual((chave.seq, chave.bloco), (2, 110))
+        self.assertEqual(chave.chave_publica.hex(), r["chave_publica"])  # só a do pedido que pediu
+        self.assertEqual(self.cadeia.elos[2][1], (f"{2:064x}", 0))       # gasta o fio do elo 1
+        d = self.cofre.pedido(com["id"])
+        self.assertEqual(d["chave_na_cadeia"]["seq"], 2)
+        self.assertEqual(self.cofre.publicacao(110)["chaves_na_cadeia"],
+                         [{"pedido": com["id"], "seq": 2, "txid": f"{3:064x}"}])
+        self.assertEqual([e["tipo"] for e in self.cofre.elos()], ["chave", "publicacao", "inicio"])
+        self.cofre.tick()
+        self.assertEqual(len(self.cadeia.elos), 3)  # não grava de novo
+
+    def test_opcao_desligada(self):
+        self.cofre.taxa_cadeia_sats = None
+        with self.assertRaises(ErroPedido):
+            self.cofre.criar_pedido(110, "simulado", na_cadeia=True)
+
+    def test_migra_banco_antigo(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            caminho = os.path.join(d, "velho.sqlite3")
+            velho = sqlite3.connect(caminho)
+            velho.executescript("CREATE TABLE pedidos (id TEXT PRIMARY KEY, bloco INTEGER NOT NULL, forma TEXT NOT NULL,"
+                                " cobranca_id TEXT NOT NULL, cobranca TEXT NOT NULL, sats INTEGER NOT NULL,"
+                                " estado TEXT NOT NULL, criado INTEGER NOT NULL, expira INTEGER NOT NULL, pago_em INTEGER);"
+                                "INSERT INTO pedidos VALUES ('" + "ab" * 16 + "', 500, 'simulado', 'c', 'c', 1000,"
+                                " 'pago', 0, 0, 0);")
+            velho.commit()
+            velho.close()
+            db = conectar(caminho)
+            row = db.execute("SELECT na_cadeia, elo_chave FROM pedidos").fetchone()
+            self.assertEqual((row[0], row[1]), (0, None))
+            db.close()
 
     def test_info_da_fila(self):
         self.cofre.tick()

@@ -17,7 +17,8 @@ from dataclasses import dataclass
 
 from . import secp
 
-VERSAO = 1
+VERSAO = 1          # arquivo de publicação
+VERSAO_RECIBO = 2   # v2: inclui a opção de gravar a chave na blockchain
 TAM_ID = 16
 
 
@@ -49,23 +50,33 @@ def chave_do_servico(mestre: bytes) -> int:
 
 # ---------------- recibo ----------------
 
-def mensagem_recibo(servico: bytes, bloco: int, pedido: bytes, chave: bytes) -> bytes:
-    return secp.hash_marcado("cofrebtc/recibo", servico + _u32(bloco) + pedido + chave)
+def mensagem_recibo(servico: bytes, bloco: int, pedido: bytes, chave: bytes,
+                    na_cadeia: bool | None = None) -> bytes:
+    """Mensagem assinada no recibo. Versão 1 (na_cadeia=None) não tem a opção; a versão 2
+    inclui a promessa de gravar a chave na blockchain, para o cliente poder cobrá-la."""
+    if na_cadeia is None:
+        return secp.hash_marcado("cofrebtc/recibo", servico + _u32(bloco) + pedido + chave)
+    return secp.hash_marcado("cofrebtc/recibo/v2",
+                             servico + _u32(bloco) + pedido + chave + bytes([1 if na_cadeia else 0]))
 
 
-def recibo(mestre: bytes, bloco: int, pedido: bytes) -> dict:
+def recibo(mestre: bytes, bloco: int, pedido: bytes, na_cadeia: bool = False) -> dict:
     """O que o cliente recebe ao pagar: a chave pública e a promessa assinada."""
     ks = chave_do_servico(mestre)
     servico = secp.xonly(ks)
     chave = secp.publica(chave_privada(mestre, bloco, pedido))
-    sig = secp.assinar(ks, mensagem_recibo(servico, bloco, pedido, chave))
-    return {"versao": VERSAO, "servico": servico.hex(), "bloco": bloco, "pedido": pedido.hex(),
-            "chave_publica": chave.hex(), "assinatura": sig.hex()}
+    sig = secp.assinar(ks, mensagem_recibo(servico, bloco, pedido, chave, bool(na_cadeia)))
+    return {"versao": VERSAO_RECIBO, "servico": servico.hex(), "bloco": bloco, "pedido": pedido.hex(),
+            "chave_publica": chave.hex(), "na_cadeia": bool(na_cadeia), "assinatura": sig.hex()}
 
 
 def conferir_recibo(r: dict, servico_esperado: str | None = None) -> None:
     """Levanta ValueError se o recibo não for válido (ou não for do serviço esperado)."""
-    if r.get("versao") != VERSAO:
+    if r.get("versao") == 1:
+        na_cadeia = None
+    elif r.get("versao") == VERSAO_RECIBO and isinstance(r.get("na_cadeia"), bool):
+        na_cadeia = r["na_cadeia"]
+    else:
         raise ValueError("versão de recibo desconhecida")
     servico = bytes.fromhex(r["servico"])
     if servico_esperado is not None and r["servico"] != servico_esperado:
@@ -74,7 +85,7 @@ def conferir_recibo(r: dict, servico_esperado: str | None = None) -> None:
     secp.descomprimir(chave)
     if len(pedido) != TAM_ID:
         raise ValueError("id de pedido com tamanho errado")
-    if not secp.verificar(servico, mensagem_recibo(servico, r["bloco"], pedido, chave),
+    if not secp.verificar(servico, mensagem_recibo(servico, r["bloco"], pedido, chave, na_cadeia),
                           bytes.fromhex(r["assinatura"])):
         raise ValueError("assinatura do recibo não confere")
 

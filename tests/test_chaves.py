@@ -60,6 +60,28 @@ class TestRecibo(unittest.TestCase):
                 chaves.conferir_recibo({**r, campo: valor})
 
 
+class TestReciboV2(unittest.TestCase):
+    def test_promessa_na_cadeia_assinada(self):
+        r = chaves.recibo(MESTRE, 500, PEDIDO, na_cadeia=True)
+        self.assertEqual((r["versao"], r["na_cadeia"]), (2, True))
+        chaves.conferir_recibo(r)
+        with self.assertRaises(ValueError):  # tirar a promessa invalida a assinatura
+            chaves.conferir_recibo({**r, "na_cadeia": False})
+        with self.assertRaises(ValueError):
+            chaves.conferir_recibo({**r, "na_cadeia": "sim"})
+        chaves.conferir_recibo(chaves.recibo(MESTRE, 500, PEDIDO))
+
+    def test_recibo_v1_continua_valido(self):
+        ks = chaves.chave_do_servico(MESTRE)
+        servico, chave = secp.xonly(ks), secp.publica(chaves.chave_privada(MESTRE, 500, PEDIDO))
+        sig = secp.assinar(ks, chaves.mensagem_recibo(servico, 500, PEDIDO, chave))
+        v1 = {"versao": 1, "servico": servico.hex(), "bloco": 500, "pedido": PEDIDO.hex(),
+              "chave_publica": chave.hex(), "assinatura": sig.hex()}
+        chaves.conferir_recibo(v1)
+        with self.assertRaises(ValueError):  # a assinatura v1 não vale como v2
+            chaves.conferir_recibo({**v1, "versao": 2, "na_cadeia": False})
+
+
 class TestPublicacao(unittest.TestCase):
     def test_arquivo_e_resumo(self):
         pedidos = [PEDIDO, bytes(16), b"" * 16]

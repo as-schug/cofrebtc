@@ -30,6 +30,16 @@ class TestFila(unittest.TestCase):
         with self.assertRaises(ValueError):
             fila.Marca.ler(b"CBK1" + dados[4:])
 
+    def test_marca_de_chave(self):
+        m = fila.MarcaChave(XONLY[:8], 4, 900, 123456789)
+        dados = m.codificar()
+        self.assertEqual(len(dados), fila.TAM_MARCA_CHAVE)
+        self.assertLessEqual(len(dados), 80)  # cabe no limite tradicional do OP_RETURN
+        self.assertEqual(fila.ler_marca(dados), m)
+        self.assertEqual(m.chave_publica, secp.publica(123456789))
+        with self.assertRaises(ValueError):
+            fila.MarcaChave.ler(dados[:20] + bytes(32))  # chave privada zero
+
 
 # ---------------- vigia com um nó falso ----------------
 
@@ -38,6 +48,10 @@ def _tx(txid, entradas, saidas):
     return {"txid": txid,
             "vin": [{"txid": t, "vout": v, "prevout": {"scriptPubKey": {"hex": s}}} for t, v, s in entradas],
             "vout": [{"n": i, "scriptPubKey": {"hex": s}} for i, s in enumerate(saidas)]}
+
+
+def _marca_chave(seq, bloco, privada, servico=XONLY):
+    return fila.script_op_return(fila.MarcaChave(servico[:8], seq, bloco, privada).codificar())
 
 
 def _marca(seq, bloco=0, qtd=0, resumo=bytes(32), servico=XONLY):
@@ -139,6 +153,52 @@ class TestVigia(unittest.TestCase):
         self.no.bloco(_tx("falso", [("x", 0, OUTRO)], [SCRIPT, _marca(0)]))
         self.assertEqual(self.tipos(self.vigia.passo()), ["alerta_falsa"])
         self.assertEqual(self.vigia.e["seq"], -1)
+
+    def _inicio(self):
+        self.no.bloco(_tx("fundo", [("x", 0, OUTRO)], [SCRIPT]))
+        self.no.bloco(_tx("inicio", [("fundo", 0, SCRIPT)], [SCRIPT, _marca(0)]))
+
+    def test_chave_lida_da_cadeia_sem_o_site(self):
+        self._inicio()                                                                        # 1, 2
+        pedido = bytes([0xdd]) * 16
+        v = Vigia(self.no, SERVICO, lambda b: None, desde=1, tolerancia=3)  # site fora do ar
+        v.vigiar_recibo(chaves.recibo(MESTRE, 5, pedido, na_cadeia=True))
+        arq = chaves.arquivo_publicacao(MESTRE, 5, [pedido])
+        k = chaves.chave_privada(MESTRE, 5, pedido)
+        self.no.vazios(3)                                                                     # 3..5
+        self.no.bloco(_tx("elo1", [("inicio", 0, SCRIPT)], [SCRIPT, _marca(1, 5, 1, bytes.fromhex(arq["resumo"]))]),
+                      _tx("elo2", [("elo1", 0, SCRIPT)], [SCRIPT, _marca_chave(2, 5, k)]))   # 6
+        ev = v.passo()
+        self.assertEqual(self.tipos(ev), ["elo", "elo", "chave_na_cadeia", "recibo_ok", "alerta_arquivo"])
+        self.assertIn("blockchain", ev[3].texto)
+        self.no.vazios(5)
+        self.assertEqual(self.tipos(v.passo()), [])  # nem calote nem alerta de cadeia
+
+    def test_chave_prometida_que_nao_foi_gravada(self):
+        self._inicio()
+        pedido = bytes([0xee]) * 16
+        self.vigia.vigiar_recibo(chaves.recibo(MESTRE, 5, pedido, na_cadeia=True))
+        arq = chaves.arquivo_publicacao(MESTRE, 5, [self.pedido_a, self.pedido_b, pedido])
+        self.arquivos[5] = arq
+        self.no.vazios(3)
+        self.no.bloco(_tx("elo1", [("inicio", 0, SCRIPT)], [SCRIPT, _marca(1, 5, 3, bytes.fromhex(arq["resumo"]))]))
+        self.no.vazios(2)                                                                     # 7, 8: tolerância
+        ev = self.vigia.passo()
+        self.assertIn("alerta_cadeia", self.tipos(ev))
+        self.assertEqual(self.tipos(ev).count("recibo_ok"), 3)  # o arquivo trouxe as três chaves
+        # A chave aparece depois: resolvido, com atraso.
+        k = chaves.chave_privada(MESTRE, 5, pedido)
+        self.no.bloco(_tx("elo2", [("elo1", 0, SCRIPT)], [SCRIPT, _marca_chave(2, 5, k)]))
+        ev = self.vigia.passo()
+        self.assertEqual(self.tipos(ev), ["chave_na_cadeia", "recibo_ok"])
+        self.assertIn("atraso", ev[1].texto)
+
+    def test_chave_gravada_cedo(self):
+        self._inicio()
+        k = chaves.chave_privada(MESTRE, 50, bytes([1]) * 16)
+        self.no.bloco(_tx("elo1", [("inicio", 0, SCRIPT)], [SCRIPT, _marca_chave(1, 50, k)]))
+        ev = self.vigia.passo()
+        self.assertEqual(self.tipos(ev), ["elo", "chave_na_cadeia", "alerta_cedo"])
 
     def test_recibo_de_outro_servico(self):
         with self.assertRaises(ValueError):
