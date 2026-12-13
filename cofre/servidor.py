@@ -1,7 +1,10 @@
-"""Servidor HTTP do cofre (só regtest).
+"""Servidor HTTP do cofre.
 
     python -m cofre.servidor --bitcoin-pasta <datadir do regtest> --preco 1000 \
         --lnd-pasta <pasta do LND> --lnd-porta 8081 --simular-pagamento
+
+Fora da regtest (--rede signet, testnet4, test ou main) ele só sobe com
+--aceito-riscos, depois de mostrar os riscos deste protótipo.
 
 API (JSON):
     GET  /api/info                    serviço, altura, preço, blocos permitidos
@@ -25,7 +28,7 @@ from pathlib import Path
 
 from .cadeia import CadeiaBitcoind
 from .chaves import chave_do_servico
-from .nos import BitcoinRPC, LndREST, garantir_carteira
+from .nos import BitcoinRPC, LndREST, conectar_no, garantir_carteira
 from .pagamentos import Lightning, OnChain, Simulado
 from .servico import Cofre, ErroPedido, carregar_mestre, conectar
 
@@ -34,7 +37,7 @@ TIPOS = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=u
          ".css": "text/css; charset=utf-8"}
 
 
-def criar_handler(cofre: Cofre, simulado: Simulado | None):
+def criar_handler(cofre: Cofre, simulado: Simulado | None, rede: str = "regtest"):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):  # silencioso
             pass
@@ -65,7 +68,7 @@ def criar_handler(cofre: Cofre, simulado: Simulado | None):
                 if caminho == "/":
                     return self._estatico("index.html")
                 if caminho == "/api/info":
-                    return self._json(200, {**cofre.info(), "simulado": simulado is not None})
+                    return self._json(200, {**cofre.info(), "simulado": simulado is not None, "rede": rede})
                 if m := re.fullmatch(r"/api/pedidos/([0-9a-f]{32})", caminho):
                     return self._json(200, cofre.pedido(m[1]))
                 if caminho == "/api/fila":
@@ -131,10 +134,23 @@ def minerador(rpc: BitcoinRPC, carteira: BitcoinRPC, segundos: float, parar: thr
             print(f"erro ao minerar: {e}", file=sys.stderr, flush=True)
 
 
+RISCOS = """\
+Este é um protótipo. Fora da regtest, saiba que:
+  - a criptografia é Python puro, sem proteção contra ataques de tempo, e a cifra
+    do selo não foi auditada;
+  - nem o serviço nem o vigia tratam reorganizações da cadeia;
+  - o reembolso de quem paga depois do bloco é manual;
+  - o arquivo do segredo mestre não tem backup nem divisão entre guardiões: perdê-lo
+    impede publicar as chaves já vendidas;
+  - cobrar por um serviço com dinheiro real pode ter implicações legais."""
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="cofrebtc: chaves com data marcada (regtest)")
-    ap.add_argument("--bitcoin-pasta", required=True, help="pasta de dados do bitcoind (regtest)")
-    ap.add_argument("--rpc-porta", type=int, default=18443)
+    ap = argparse.ArgumentParser(description="cofrebtc: chaves com data marcada")
+    ap.add_argument("--rede", default="regtest", choices=["regtest", "signet", "testnet4", "test", "main"])
+    ap.add_argument("--aceito-riscos", action="store_true", help="necessário fora da regtest")
+    ap.add_argument("--bitcoin-pasta", required=True, help="pasta de dados do bitcoind")
+    ap.add_argument("--rpc-porta", type=int, help="padrão: a porta da rede escolhida")
     ap.add_argument("--carteira", default="cofre", help="carteira que paga a marca e recebe on-chain")
     ap.add_argument("--lnd-pasta", help="pasta do LND do serviço (ativa Lightning)")
     ap.add_argument("--lnd-porta", type=int, default=8081, help="porta REST do LND")
@@ -150,13 +166,19 @@ def main(argv=None) -> int:
         if hasattr(f, "reconfigure") and (f.encoding or "").lower() != "utf-8":
             f.reconfigure(encoding="utf-8")
 
-    rpc =BitcoinRPC.da_pasta(a.bitcoin_pasta, porta=a.rpc_porta)
-    if rpc.getblockchaininfo()["chain"] != "regtest":
-        sys.exit("este protótipo só roda em regtest")
+    if a.rede != "regtest":
+        print(RISCOS, file=sys.stderr, flush=True)
+        if not a.aceito_riscos:
+            sys.exit(f"\nPara rodar na rede '{a.rede}' mesmo assim, acrescente --aceito-riscos.")
+        if a.auto_minerar > 0:
+            sys.exit("--auto-minerar só funciona na regtest")
+        if a.simular_pagamento:
+            print("AVISO: com --simular-pagamento, qualquer um recebe chaves sem pagar.", file=sys.stderr)
+    rpc = conectar_no(a.bitcoin_pasta, a.rede, a.rpc_porta)
     carteira = garantir_carteira(rpc, a.carteira)
     formas: dict = {"onchain": OnChain(carteira)}
     if a.lnd_pasta:
-        formas["ln"] = Lightning(LndREST.da_pasta(a.lnd_pasta, a.lnd_porta))
+        formas["ln"] = Lightning(LndREST.da_pasta(a.lnd_pasta, a.lnd_porta, a.rede))
     simulado = Simulado() if a.simular_pagamento else None
     if simulado:
         formas["simulado"] = simulado
@@ -170,8 +192,8 @@ def main(argv=None) -> int:
     threading.Thread(target=laco, args=(cofre, parar), daemon=True).start()
     if a.auto_minerar > 0:
         threading.Thread(target=minerador, args=(rpc, carteira, a.auto_minerar, parar), daemon=True).start()
-    srv = ThreadingHTTPServer(("127.0.0.1", a.porta), criar_handler(cofre, simulado))
-    print(f"cofrebtc em http://127.0.0.1:{a.porta}  serviço {cofre.servico}", flush=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", a.porta), criar_handler(cofre, simulado, a.rede))
+    print(f"cofrebtc em http://127.0.0.1:{a.porta}  rede {a.rede}  serviço {cofre.servico}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

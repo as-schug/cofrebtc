@@ -153,6 +153,12 @@ class TestCofre(unittest.TestCase):
         self.assertEqual(self.cadeia.transmitidas, ["hex" + f"{1:064x}", "hex" + f"{2:064x}"])
         self.assertEqual([e["seq"] for e in self.cofre.elos()], [1, 0])
 
+    def test_forma_desligada_nao_derruba_o_tick(self):
+        p = self.cofre.criar_pedido(110, "simulado")
+        self.cofre.formas.pop("simulado")  # reiniciado sem essa forma de pagamento
+        self.cofre.tick()
+        self.assertEqual(self.cofre.pedido(p["id"])["estado"], "aguardando")
+
     def test_info_da_fila(self):
         self.cofre.tick()
         f = self.cofre.info()["fila"]

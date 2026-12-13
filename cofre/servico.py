@@ -169,8 +169,8 @@ class Cofre:
 
     def _atualizar(self, row: sqlite3.Row, altura: int) -> None:
         """Confere o pagamento de um pedido que ainda espera."""
-        if row["estado"] not in ("aguardando", "expirado"):
-            return
+        if row["estado"] not in ("aguardando", "expirado") or row["forma"] not in self.formas:
+            return  # forma de pagamento desligada nesta execução: confere quando voltar
         recebido = self.formas[row["forma"]].recebido(row["cobranca_id"])
         if recebido >= row["sats"]:
             # Pago com o bloco N já existindo: a chave pode já ter sido revelada.

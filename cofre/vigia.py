@@ -31,7 +31,7 @@ from typing import Callable, Optional
 
 from . import chaves, fila, secp
 from .cadeia import elo_da_tx
-from .nos import BitcoinRPC
+from .nos import BitcoinRPC, conectar_no
 
 
 @dataclass
@@ -219,7 +219,8 @@ def main(argv=None) -> int:
     ap.add_argument("--servidor", required=True, help="URL do serviço (arquivos e descoberta)")
     ap.add_argument("--espelho", action="append", default=[], help="outra fonte dos arquivos")
     ap.add_argument("--bitcoin-pasta", required=True)
-    ap.add_argument("--rpc-porta", type=int, default=18443)
+    ap.add_argument("--rede", default="regtest", choices=["regtest", "signet", "testnet4", "test", "main"])
+    ap.add_argument("--rpc-porta", type=int, help="padrão: a porta da rede escolhida")
     ap.add_argument("--estado", default="vigia.json")
     ap.add_argument("--servico", help="chave do serviço (x-only, hex); sem ela, confia na que o servidor informar")
     ap.add_argument("--recibo", action="append", default=[], help="recibo para vigiar")
@@ -244,7 +245,7 @@ def main(argv=None) -> int:
     if estado is None and desde is None:
         sys.exit("não sei onde a fila começa: informe --desde")
 
-    rpc = BitcoinRPC.da_pasta(a.bitcoin_pasta, porta=a.rpc_porta)
+    rpc = conectar_no(a.bitcoin_pasta, a.rede, a.rpc_porta)
     v = Vigia(rpc, servico, baixador([a.servidor] + a.espelho), estado, desde or 0, a.tolerancia, a.atraso)
     for r in a.recibo:
         v.vigiar_recibo(json.loads(Path(r).read_text(encoding="utf-8")))

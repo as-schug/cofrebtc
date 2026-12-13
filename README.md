@@ -7,8 +7,8 @@ bloco que você escolheu existir.
 Analogia: o serviço é uma fábrica de cadeados com data. Você recebe o cadeado aberto, tranca o que
 quiser com ele, e no bloco N o serviço divulga o segredo do cadeado para todos.
 
-> Protótipo para **regtest** (rede de teste local, moedas sem valor). O servidor se recusa a rodar
-> em outra rede.
+> Protótipo feito e testado na **regtest** (rede de teste local, moedas sem valor). Em outra rede, o
+> servidor mostra os riscos e só sobe com `--aceito-riscos` (veja [Redes](#redes)).
 
 ## A fragilidade é assumida
 
@@ -111,8 +111,7 @@ priv = HMAC-SHA256(mestre, "cofrebtc-chave-v1" | N | id_do_pedido) mod n
 
 ## Usar
 
-Requer Python 3.10+, sem bibliotecas externas, e um bitcoind em regtest. O LND é opcional, para
-Lightning.
+Requer Python 3.10+, sem bibliotecas externas, e um bitcoind. O LND é opcional, para Lightning.
 
 ```
 python -m cofre.servidor --bitcoin-pasta <datadir-regtest> --preco 1000 --simular-pagamento --auto-minerar 10
@@ -137,6 +136,27 @@ python -m cofre.cliente abrir selo.json --segredo segredo.txt --servidor http://
 
 `selar` só precisa da combinada, que é pública. Qualquer pessoa pode selar uma mensagem que só
 abre depois do bloco N e com o segredo do cliente.
+
+### Redes
+
+As três ferramentas (servidor, cliente e vigia) aceitam a opção `--rede`, com estes valores:
+
+| `--rede` | Rede | Porta RPC padrão |
+|---|---|---|
+| `regtest` (padrão) | rede local de testes | 18443 |
+| `signet` | rede pública de testes | 38332 |
+| `testnet4` | rede pública de testes | 48332 |
+| `test` | testnet3 | 18332 |
+| `main` | Bitcoin de verdade | 8332 |
+
+- A rede define onde procurar o `.cookie` dentro da pasta do nó e qual porta usar. `--rpc-porta`
+  troca a porta.
+- As ferramentas conferem que o nó está mesmo na rede pedida, para evitar usar a carteira errada
+  por engano.
+- Fora da regtest:
+  - o servidor lista os riscos deste protótipo e só sobe com `--aceito-riscos`;
+  - `--auto-minerar` não funciona;
+  - `--simular-pagamento` funciona, mas avisa que qualquer um recebe chaves sem pagar.
 
 ### API
 

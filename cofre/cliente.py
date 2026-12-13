@@ -24,6 +24,7 @@ from pathlib import Path
 
 from . import chaves, secp, selo
 from .cadeia import conferir_elo
+from .nos import REDES, conectar_no
 
 
 def _http(url: str, corpo: dict | None = None) -> dict:
@@ -123,13 +124,17 @@ def main(argv=None) -> int:
     p.add_argument("selo")
     p.add_argument("--segredo", required=True)
     p.add_argument("--servidor", required=True)
-    p.add_argument("--bitcoin-pasta", help="confere também a marca na cadeia (regtest)")
+    p.add_argument("--bitcoin-pasta", help="confere também a marca na cadeia com o seu nó")
+    p.add_argument("--rede", default="regtest", choices=list(REDES))
+    p.add_argument("--rpc-porta", type=int)
 
     p = sub.add_parser("conferir-publicacao")
     p.add_argument("--servidor", required=True)
     p.add_argument("bloco", type=int)
     p.add_argument("--servico")
     p.add_argument("--bitcoin-pasta")
+    p.add_argument("--rede", default="regtest", choices=list(REDES))
+    p.add_argument("--rpc-porta", type=int)
 
     a = ap.parse_args(argv)
     for f in (sys.stdout, sys.stderr):  # console do Windows não usa UTF-8 por padrão
@@ -137,8 +142,7 @@ def main(argv=None) -> int:
             f.reconfigure(encoding="utf-8")
     rpc = None
     if getattr(a, "bitcoin_pasta", None):
-        from .nos import BitcoinRPC
-        rpc = BitcoinRPC.da_pasta(a.bitcoin_pasta)
+        rpc = conectar_no(a.bitcoin_pasta, a.rede, a.rpc_porta)
 
     if a.cmd == "pedir":
         _gravar(_http(f"{a.servidor.rstrip('/')}/api/pedidos", {"bloco": a.bloco, "forma": a.forma}), None)

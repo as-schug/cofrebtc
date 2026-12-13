@@ -13,6 +13,22 @@ from typing import Any, Optional
 
 SATS_POR_BTC = 100_000_000
 
+# Nome da rede (como o bitcoind informa em getblockchaininfo "chain") ->
+# (subpasta do .cookie, porta RPC padrão, nome da rede no LND)
+REDES = {
+    "main": ("", 8332, "mainnet"),
+    "test": ("testnet3", 18332, "testnet"),
+    "testnet4": ("testnet4", 48332, "testnet4"),
+    "signet": ("signet", 38332, "signet"),
+    "regtest": ("regtest", 18443, "regtest"),
+}
+
+
+def _rede(rede: str) -> tuple[str, int, str]:
+    if rede not in REDES:
+        raise ValueError(f"rede desconhecida: {rede} (use {', '.join(REDES)})")
+    return REDES[rede]
+
 
 def btc_para_sats(btc) -> int:
     return int((Decimal(str(btc)) * SATS_POR_BTC).to_integral_value())
@@ -37,13 +53,19 @@ class BitcoinRPC:
         self.timeout = timeout
 
     @classmethod
-    def da_pasta(cls, pasta: str, rede: str = "regtest", porta: int = 18443,
+    def da_pasta(cls, pasta: str, rede: str = "regtest", porta: Optional[int] = None,
                  host: str = "127.0.0.1") -> "BitcoinRPC":
         """Autentica pelo arquivo .cookie que o bitcoind cria na pasta de dados."""
-        sub = "" if rede == "main" else rede
+        sub, porta_padrao, _ = _rede(rede)
         with open(os.path.join(pasta, sub, ".cookie"), encoding="utf-8") as f:
             usuario, senha = f.read().strip().split(":", 1)
-        return cls(f"http://{host}:{porta}", usuario, senha)
+        return cls(f"http://{host}:{porta or porta_padrao}", usuario, senha)
+
+    def conferir_rede(self, rede: str) -> None:
+        """Garante que o nó está na rede esperada (evita usar a carteira errada por engano)."""
+        real = self.getblockchaininfo()["chain"]
+        if real != rede:
+            raise SystemExit(f"o nó está na rede '{real}', mas foi pedida '{rede}'")
 
     def carteira(self, nome: str) -> "BitcoinRPC":
         base = self.url.split("/wallet/")[0]
@@ -72,6 +94,19 @@ class BitcoinRPC:
         return lambda *params: self.call(metodo, *params)
 
 
+def conectar_no(pasta: str, rede: str, porta: Optional[int] = None) -> BitcoinRPC:
+    """Para as ferramentas de linha de comando: conecta e confere a rede, com mensagens claras."""
+    try:
+        rpc = BitcoinRPC.da_pasta(pasta, rede, porta)
+        rpc.conferir_rede(rede)
+    except FileNotFoundError:
+        raise SystemExit(f"não achei o .cookie do bitcoind da rede '{rede}' em {pasta}: "
+                         "o nó está rodando nessa rede, com essa pasta de dados?") from None
+    except OSError as e:
+        raise SystemExit(f"não consegui falar com o bitcoind da rede '{rede}': {e}") from None
+    return rpc
+
+
 def garantir_carteira(rpc: BitcoinRPC, nome: str) -> BitcoinRPC:
     if nome not in rpc.listwallets():
         try:
@@ -98,7 +133,7 @@ class LndREST:
         # 127.0.0.1 e não "localhost": no Windows "localhost" tenta IPv6 primeiro e
         # perde ~2 s por chamada.
         return cls(f"127.0.0.1:{porta_rest}", os.path.join(pasta, "tls.cert"),
-                   os.path.join(pasta, "data", "chain", "bitcoin", rede, "admin.macaroon"))
+                   os.path.join(pasta, "data", "chain", "bitcoin", _rede(rede)[2], "admin.macaroon"))
 
     def _pedir(self, metodo: str, caminho: str, corpo: Optional[dict] = None):
         dados = None if corpo is None else json.dumps(corpo).encode()
