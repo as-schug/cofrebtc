@@ -189,6 +189,11 @@ real ("quem vence o jogo?"), com uma chave por resultado. O protocolo está em
 - **vigia de oráculos:** confere prazos, assinaturas, hashes prometidos, calotes e divergências,
   e publica os alertas assinados.
 
+- **usar o resultado:**
+  - selar uma mensagem que só abre se m de n oráculos atestarem um resultado;
+  - cobrar por Lightning um pagamento que só é recebido se o resultado acontecer e que volta,
+    se não acontecer.
+
 Por enquanto as mensagens circulam por uma pasta que faz o papel de relay Nostr.
 
 ```
@@ -198,6 +203,13 @@ python -m cofre.oraculo adotar  --ficha <id> --chave oraculo.chave --relay relay
 python -m cofre.oraculo atestar --ficha <id> --resultado "Time A" --chave oraculo.chave --relay relay/
 python -m cofre.oraculo ver     --ficha <id> --relay relay/
 python -m cofre.oraculo vigiar  --relay relay/ --estado vigia.json --chave vigia.chave
+
+# usar o resultado
+python -m cofre.oraculo selar   --ficha <id> --oraculo <pub> [--oraculo <pub2> ...] --minimo 1     --resultado "Time A" --mensagem "texto" --saida selo.json --relay relay/
+python -m cofre.oraculo abrir   --selo selo.json --relay relay/
+python -m cofre.oraculo cobrar  --ficha <id> --oraculo <pub> --resultado "Time A" --sats 5000     --lnd-pasta <lnd> --lnd-porta 8081 --relay relay/
+python -m cofre.oraculo conferir-invoice --ficha <id> --oraculo <pub> --resultado "Time A"     --invoice lnbcrt... --lnd-pasta <lnd> --lnd-porta 8082 --relay relay/
+python -m cofre.oraculo liberar --ficha <id> --oraculo <pub> --resultado "Time A"     --lnd-pasta <lnd> --lnd-porta 8081 --relay relay/ --aguardar
 ```
 
 ## Usar
@@ -271,6 +283,8 @@ python -m unittest discover -s tests -t .
 - `tests/test_fila_vigia.py` testa o vigia contra um nó falso, com todos os alertas.
 - `tests/test_oraculo.py` testa o oráculo de eventos: fichas válidas e inválidas, selos por
   resultado, chave revelada por dois atestados e todos os alertas do vigia de oráculos.
+- `tests/test_oraculo_ln.py` testa o pagamento Lightning por resultado do oráculo (precisa dos
+  dois nós LND).
 - `tests/test_condicional.py` testa o pagamento Lightning recebível só depois do bloco N (precisa
   dos dois nós LND).
 - `tests/test_regtest.py` roda o ciclo completo num nó de verdade:

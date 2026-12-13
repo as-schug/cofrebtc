@@ -15,7 +15,8 @@
 | Atestar dois resultados revela a chave do oráculo | `atestado.recuperar_chave` | feito e testado |
 | Vigia de oráculos, com alertas assinados (kind 3883) | `cofre/oraculo/vigia.py` | feito |
 | Linha de comando | `python -m cofre.oraculo` | feito |
-| Selar mensagem ou travar pagamento Lightning por resultado | — | a fazer (passo 4) |
+| Selar mensagem por resultado, com junta m de n (Shamir) | `cofre/oraculo/selo_resultado.py` | feito |
+| Pagamento Lightning recebível só se o resultado acontecer | `cofre/oraculo/pagamento.py` | feito e testado na regtest |
 | Relay Nostr de verdade | — | a fazer (passo 5) |
 | Formato exato do dlcspecs, eventos numéricos | — | a fazer |
 
@@ -248,6 +249,35 @@ Regras:
 - **Atestado depois do `limite` não vale.** Os contratos já terão seguido para o reembolso.
 - Quando o NIP-88 se firmar, o oráculo pode publicar o mesmo atestado também no kind 89, para
   as carteiras de DLC que já o leem.
+
+## Usar o resultado (passo 4)
+
+### Mensagem selada por resultado
+
+1. Sorteia-se uma chave `t`, e a mensagem é selada para `t·G`.
+2. `t` é cortada em n pedaços (Shamir): quaisquer m pedaços a refazem.
+3. O pedaço j é selado para a chave pública do resultado escolhido, na adoção do oráculo j.
+4. Com m atestados desse resultado, entre o momento e o limite, juntam-se os pedaços e a
+   mensagem abre.
+
+Com um oráculo só, é m = n = 1. Atestados fora da janela (antes do momento ou depois do
+limite) não contam.
+
+### Pagamento Lightning por resultado
+
+1. Quem recebe cria uma hold invoice com o hash que o oráculo prometeu, na adoção, para o
+   resultado.
+2. Quem paga confere que o hash é o prometido, que o prazo passa do limite e que o momento ainda
+   não chegou. Então paga, e o dinheiro fica pendurado.
+3. Quando o oráculo atesta:
+   - se atestou esse resultado, quem recebe tira a preimagem do atestado e conclui;
+   - se atestou outro, ou não atestou até o limite, quem recebe cancela e o dinheiro volta na
+     hora. Se ninguém fizer nada, volta sozinho no prazo da invoice.
+
+**Cuidado:** o hash é o mesmo para todos que usam aquele oráculo e aquele resultado. Depois do
+atestado a preimagem é pública, e um pagamento feito com esse hash poderia ficar com um nó do
+caminho. Por isso `conferir-invoice` e `cobrar` recusam depois do momento. Pelo mesmo motivo,
+esses pagamentos podem ser ligados entre si. PTLCs resolveriam as duas coisas.
 
 ## Modelos
 

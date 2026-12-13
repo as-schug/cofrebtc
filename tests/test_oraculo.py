@@ -12,6 +12,7 @@ from cofre.chaves import json_canonico
 from cofre.oraculo import atestado as A
 from cofre.oraculo import ficha as F
 from cofre.oraculo import nostr
+from cofre.oraculo import selo_resultado as SR
 from cofre.oraculo.__main__ import main as cli
 from cofre.oraculo.vigia import VigiaOraculos, placar
 
@@ -278,6 +279,68 @@ class TestVigia(unittest.TestCase):
         self.assertEqual(de_novo.passo(), [])
 
 
+class TestSeloPorResultado(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.relay = nostr.RelayPasta(self.tmp.name)
+        ev = F.mensagem(EMISSOR, ficha_eleicao(), MOMENTO - 86400)
+        self.relay.publicar(ev)
+        self.fi = F.ler(ev)
+        self.chaves = [0x0B1, 0x0B2, 0x0B3, 0x0B4, 0x0B5]
+        self.ads = []
+        for k in self.chaves:
+            e = A.adotar(k, self.fi, MOMENTO - 3600)
+            self.relay.publicar(e)
+            self.ads.append(A.ler_adocao(e, self.fi))
+        self.pubs = [secp.xonly(k).hex() for k in self.chaves]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def atestar(self, j, res, quando=MOMENTO + 60):
+        self.relay.publicar(A.atestar(self.chaves[j], self.fi, self.ads[j], res, created_at=quando))
+
+    def test_um_oraculo(self):
+        s = SR.selar(self.relay, self.fi.id, self.pubs[:1], "Fulano", b"oi")
+        with self.assertRaises(ValueError):
+            SR.abrir(self.relay, s)
+        self.atestar(0, "Fulano")
+        self.assertEqual(SR.abrir(self.relay, s), b"oi")
+
+    def test_tres_de_cinco(self):
+        s = SR.selar(self.relay, self.fi.id, self.pubs, "Beltrano", b"3 de 5", minimo=3)
+        self.atestar(0, "Beltrano")
+        self.atestar(1, "Beltrano")
+        self.atestar(4, "Fulano")
+        with self.assertRaises(ValueError) as c:
+            SR.abrir(self.relay, s)
+        self.assertIn("2 de 3", str(c.exception))
+        self.assertIn("Fulano", str(c.exception))
+        self.atestar(3, "Beltrano")
+        self.assertEqual(SR.abrir(self.relay, s), b"3 de 5")
+
+    def test_atestado_cedo_nao_abre(self):
+        s = SR.selar(self.relay, self.fi.id, self.pubs[:1], "Fulano", b"oi")
+        self.atestar(0, "Fulano", quando=MOMENTO - 10)  # antes do momento: não conta
+        with self.assertRaises(ValueError):
+            SR.abrir(self.relay, s)
+
+    def test_shamir(self):
+        coef = SR._polinomio(424242, 3)
+        pedacos = [(x, SR._avaliar(coef, x)) for x in range(1, 6)]
+        for grupo in ([0, 1, 2], [1, 3, 4], [4, 0, 2]):
+            self.assertEqual(SR.juntar([pedacos[i] for i in grupo]), 424242)
+        self.assertNotEqual(SR.juntar(pedacos[:2]), 424242)
+
+    def test_recusas(self):
+        with self.assertRaises(ValueError):  # oráculo que não adotou
+            SR.selar(self.relay, self.fi.id, [secp.xonly(0x999).hex()], "Fulano", b"x")
+        with self.assertRaises(ValueError):  # mínimo maior que a junta
+            SR.selar(self.relay, self.fi.id, self.pubs[:2], "Fulano", b"x", minimo=3)
+        with self.assertRaises(ValueError):
+            SR.selar(self.relay, self.fi.id, self.pubs[:1], "Ninguém", b"x")
+
+
 class TestLinhaDeComando(unittest.TestCase):
     def rodar(self, *args):
         out = io.StringIO()
@@ -308,6 +371,14 @@ class TestLinhaDeComando(unittest.TestCase):
             self.assertIn("ANTES do momento", vig)
             ver = self.rodar("ver", "--ficha", fid, "--relay", relay)
             self.assertIn("oráculos que adotaram: 1", ver)
+            pub = secp.xonly(int(Path(d, "oraculo.chave").read_text(), 16)).hex()
+            selo_arq = os.path.join(d, "selo.json")
+            self.rodar("selar", "--ficha", fid, "--oraculo", pub, "--resultado", "Fulano",
+                       "--mensagem", "abriu", "--saida", selo_arq, "--relay", relay)
+            # O único atestado foi forçado antes do momento: não conta, o selo não abre.
+            with self.assertRaises(SystemExit) as c:
+                self.rodar("abrir", "--selo", selo_arq, "--relay", relay)
+            self.assertIn("0 de 1", str(c.exception.code))
 
 
 if __name__ == "__main__":
