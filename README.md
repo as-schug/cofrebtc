@@ -178,6 +178,28 @@ Testado na regtest com dois nós LND (`tests/test_condicional.py`):
 - **A fragilidade de sempre:** o cofre conhece a preimagem desde o início e poderia entregá-la
   antes a quem recebe.
 
+## Oráculo de eventos (rascunho)
+
+Generalização do cofre: em vez de "o bloco N chegou", o oráculo responde a uma pergunta do mundo
+real ("quem vence o jogo?"), com uma chave por resultado. O protocolo está em
+[docs/FICHA.md](docs/FICHA.md), e a primeira implementação em `cofre/oraculo/`:
+- **ficha:** a pergunta, como mensagem Nostr; o id dela é o nome do evento;
+- **adoção:** o oráculo se compromete antes do momento, anunciando o nonce;
+- **atestado:** a resposta; atestar dois resultados revela a chave privada do oráculo;
+- **vigia de oráculos:** confere prazos, assinaturas, hashes prometidos, calotes e divergências,
+  e publica os alertas assinados.
+
+Por enquanto as mensagens circulam por uma pasta que faz o papel de relay Nostr.
+
+```
+python -m cofre.oraculo chave   --arquivo oraculo.chave
+python -m cofre.oraculo ficha   --arquivo ficha.json --chave emissor.chave --relay relay/
+python -m cofre.oraculo adotar  --ficha <id> --chave oraculo.chave --relay relay/
+python -m cofre.oraculo atestar --ficha <id> --resultado "Time A" --chave oraculo.chave --relay relay/
+python -m cofre.oraculo ver     --ficha <id> --relay relay/
+python -m cofre.oraculo vigiar  --relay relay/ --estado vigia.json --chave vigia.chave
+```
+
 ## Usar
 
 Requer Python 3.10+, sem bibliotecas externas, e um bitcoind. O LND é opcional, para Lightning.
@@ -247,6 +269,8 @@ python -m unittest discover -s tests -t .
 ```
 
 - `tests/test_fila_vigia.py` testa o vigia contra um nó falso, com todos os alertas.
+- `tests/test_oraculo.py` testa o oráculo de eventos: fichas válidas e inválidas, selos por
+  resultado, chave revelada por dois atestados e todos os alertas do vigia de oráculos.
 - `tests/test_condicional.py` testa o pagamento Lightning recebível só depois do bloco N (precisa
   dos dois nós LND).
 - `tests/test_regtest.py` roda o ciclo completo num nó de verdade:

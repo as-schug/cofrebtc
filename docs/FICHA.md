@@ -1,8 +1,28 @@
 # Ficha do evento — rascunho, versão 0
 
-> **Estado:** rascunho para discussão. Nada aqui está implementado. Os números de "kind" do Nostr
-> são provisórios, e os detalhes de assinatura do padrão dos DLCs precisam ser conferidos na
-> especificação original antes de qualquer código.
+> **Estado:** rascunho para discussão, com uma primeira implementação em `cofre/oraculo/`
+> (ficha, adoção, atestado e vigia, sobre um relay de pasta). Os números de "kind" do Nostr são
+> provisórios. A mensagem assinada para cada resultado ainda é própria, não a do padrão dos DLCs,
+> que precisa ser conferida na especificação original.
+
+## O que já está implementado
+
+| Parte | Onde | Situação |
+|---|---|---|
+| Mensagens Nostr (id, assinatura) e relay de pasta | `cofre/oraculo/nostr.py` | feito; sem vetor oficial do NIP-01 conferido |
+| Ficha: campos, regras, nome do evento | `cofre/oraculo/ficha.py` | feito, para `lista` e `numero` |
+| Adoção e atestado, com um hash de pagamento por resultado | `cofre/oraculo/atestado.py` | feito só para `lista` |
+| Atestar dois resultados revela a chave do oráculo | `atestado.recuperar_chave` | feito e testado |
+| Vigia de oráculos, com alertas assinados (kind 3883) | `cofre/oraculo/vigia.py` | feito |
+| Linha de comando | `python -m cofre.oraculo` | feito |
+| Selar mensagem ou travar pagamento Lightning por resultado | — | a fazer (passo 4) |
+| Relay Nostr de verdade | — | a fazer (passo 5) |
+| Formato exato do dlcspecs, eventos numéricos | — | a fazer |
+
+A mensagem assinada para o resultado `i` é
+`hash_marcado("cofrebtc/oraculo/resultado/v0", id_da_ficha | i (4 bytes) | texto)`, e o nonce
+do oráculo para cada ficha é derivado da chave dele e do id da ficha: o mesmo para a mesma
+ficha, nunca repetido entre fichas.
 
 ## Para que serve
 

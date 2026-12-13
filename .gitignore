@@ -4,5 +4,6 @@ __pycache__/
 # banco e segredo mestre do servidor local
 .dados/
 mestre.chave
+*.chave
 # segredos e arquivos de teste do cliente
 segredo*.txt
