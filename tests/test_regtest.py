@@ -19,12 +19,13 @@ from http.server import ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
 
-from cofre import chaves, cliente
-from cofre.cadeia import CadeiaBitcoind, achar_marca
+from cofre import chaves, cliente, fila
+from cofre.cadeia import CadeiaBitcoind, conferir_elo
 from cofre.nos import BitcoinRPC, LndREST, btc_para_sats, garantir_carteira
-from cofre.pagamentos import Lightning, OnChain
+from cofre.pagamentos import Lightning, OnChain, Simulado
 from cofre.servico import Cofre, conectar
 from cofre.servidor import criar_handler
+from cofre.vigia import Vigia, baixador
 
 PASTA = os.environ.get("COFRE_BITCOIN_PASTA")
 try:
@@ -76,11 +77,17 @@ class TestRegtest(unittest.TestCase):
         if btc_para_sats(cls.servico_w.getbalance()) < 10**7:  # saldo para as marcas
             cls.pagador.sendtoaddress(cls.servico_w.getnewaddress(), 1)
             cls.minerar(1)
-        formas = {"onchain": OnChain(cls.servico_w)}
+        cls.simulado = Simulado()
+        formas = {"onchain": OnChain(cls.servico_w), "simulado": cls.simulado}
         if LND_SERVICO and LND_PAGADOR:
             formas["ln"] = Lightning(LND_SERVICO)
-        cls.cofre = Cofre(conectar(os.path.join(cls.tmp.name, "c.sqlite3")), os.urandom(32),
-                          CadeiaBitcoind(RPC, cls.servico_w), formas, 5000, margem_blocos=3)
+        mestre = os.urandom(32)
+        cls.cofre = Cofre(conectar(os.path.join(cls.tmp.name, "c.sqlite3")), mestre,
+                          CadeiaBitcoind(RPC, cls.servico_w, chaves.chave_do_servico(mestre)),
+                          formas, 5000, margem_blocos=3)
+        cls.cofre.tick()  # começa a fila
+        cls.minerar(1)
+        cls.cofre.tick()
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), criar_handler(cls.cofre, None))
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.url = f"http://127.0.0.1:{cls.srv.server_port}"
@@ -122,8 +129,9 @@ class TestRegtest(unittest.TestCase):
         self.assertEqual(self.cofre.tick(), [bloco])
         self.minerar(1)  # confirma a marca
         arq = _get(f"{self.url}/api/blocos/{bloco}")
-        self.assertGreater(achar_marca(RPC, arq["ancora"]["txid"], chaves.conferir_publicacao(arq),
-                                       arq["ancora"]["hash"]), bloco)
+        elo = conferir_elo(RPC, arq["ancora"]["txid"], bytes.fromhex(self.cofre.servico), arq["ancora"]["hash"])
+        self.assertGreater(elo.altura, bloco)
+        self.assertEqual((elo.marca.bloco, elo.marca.seq), (bloco, arq["ancora"]["seq"]))
         aberto = _cli("abrir", str(d / "selo.json"), "--segredo", segredo, "--servidor", self.url,
                       "--bitcoin-pasta", PASTA)
         self.assertEqual(aberto.strip(), f"lance lacrado via {forma}")
@@ -134,6 +142,38 @@ class TestRegtest(unittest.TestCase):
             end, _, q = cobranca.removeprefix("bitcoin:").partition("?amount=")
             self.pagador.sendtoaddress(end, q)
         self._ciclo("onchain", pagar)
+
+    def test_vigia(self):
+        servico = bytes.fromhex(self.cofre.servico)
+        # Pedido honesto.
+        bloco = RPC.getblockcount() + 4
+        honesto = self.cofre.criar_pedido(bloco, "simulado")
+        self.simulado.pagar(self.cofre._linha(honesto["id"])["cobranca_id"], 5000)
+        recibo = self.cofre.pedido(honesto["id"])["recibo"]
+        # Serviço desonesto: revela as chaves de um bloco bem à frente.
+        futuro = RPC.getblockcount() + 50
+        cedo = self.cofre.criar_pedido(futuro, "simulado")
+        self.simulado.pagar(self.cofre._linha(cedo["id"])["cobranca_id"], 5000)
+        self.cofre.tick()
+        self.cofre._publicar(futuro)
+        # Falsificação: alguém grava uma marca com o id do serviço.
+        falsa = fila.Marca(servico[:8], 99, bloco, 0, bytes(32)).codificar()
+        self.pagador.send([{"data": falsa.hex()}])
+        self.minerar(bloco - RPC.getblockcount())
+        self.cofre.tick()
+        self.minerar(1)
+        self.cofre.tick()
+
+        inicio = self.cofre.info()["fila"]["inicio_altura"]
+        self.assertIsNotNone(inicio)
+        v = Vigia(RPC, self.cofre.servico, baixador([self.url]), desde=inicio, tolerancia=3)
+        v.vigiar_recibo(recibo)
+        ev = v.passo()
+        alertas = sorted(e.tipo for e in ev if e.alerta)
+        self.assertEqual(alertas, ["alerta_cedo", "alerta_falsa"], [e.texto for e in ev])
+        self.assertIn("recibo_ok", [e.tipo for e in ev])
+        self.assertEqual(v.e["seq"], self.cofre.elos()[0]["seq"])  # chegou ao último elo
+        self.assertEqual(v.e["pendentes"], [])
 
     @unittest.skipUnless(LND_SERVICO and LND_PAGADOR, "sem os dois nós LND")
     def test_ciclo_lightning(self):

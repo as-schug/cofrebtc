@@ -39,18 +39,62 @@ e abrir tudo sozinho fingindo depender do serviço. É o "ataque da chave trapac
    Se a chave não aparecer, o recibo é a prova pública do calote.
 3. **Publicação.** Quando o bloco N existe, o serviço:
    - publica em `/api/blocos/N` um arquivo com as chaves privadas de todos os pedidos pagos para N;
-   - grava o resumo desse arquivo num OP_RETURN.
-
-   O OP_RETURN fica assim:
-
-   ```
-   "CBK1" | bloco (4 bytes) | quantidade (4) | resumo SHA-256 (32)   = 44 bytes
-   ```
+   - grava o resumo desse arquivo num OP_RETURN, num novo elo da fila (abaixo).
 
    A marca prova quando o arquivo existia e que ele não foi trocado depois. Ela não prova que a
    chave ficou em segredo até lá.
 4. **Pagou tarde?** Se o pagamento chega quando o bloco N já existe, o pedido fica `pago_tarde`:
    não há recibo (a chave pode já ter saído) e o reembolso é manual.
+
+### A fila de publicações
+
+As publicações formam uma **corrente** na blockchain, como um livro de atas com as páginas
+numeradas e costuradas umas nas outras:
+
+- Cada publicação é uma transação que **gasta o "fio"** deixado pela anterior e deixa um fio
+  novo na saída 0.
+- O fio fica no **endereço da fila**: um taproot cuja chave interna é a própria chave do serviço,
+  a mesma que assina os recibos.
+  - Quem conhece a chave do serviço calcula esse endereço sozinho.
+  - Só o serviço consegue gastar dele, então **ninguém falsifica um elo**.
+- A primeira transação (seq 0) é o **início da fila**. `/api/info` informa onde ela está.
+
+A marca v2, no OP_RETURN de cada elo, tem 56 bytes:
+
+```
+"CBK2" | id do serviço (8) | seq (4) | bloco (4) | quantidade (4) | resumo SHA-256 (32)
+```
+
+- O **id do serviço** são os 8 primeiros bytes da chave dele, e serve para filtrar as marcas
+  de cada serviço.
+- O **seq** numera os elos: 0 no início, depois 1, 2, 3...
+
+O elo é gravado no banco **antes** de ser transmitido. Se o serviço cair no meio, ele
+retransmite o mesmo elo, em vez de criar outro que gaste o mesmo fio.
+
+### O vigia
+
+Um programa que qualquer um pode rodar com o próprio nó, sem confiar no serviço:
+
+```
+python -m cofre.vigia --servidor http://127.0.0.1:8020 --bitcoin-pasta <datadir>     --servico <chave do serviço> --recibo recibo.json --estado vigia.json
+```
+
+Bloco a bloco, ele segue a corrente a partir do início. Avisa com `[ALERTA]` quando:
+
+| Alerta | Quando |
+|---|---|
+| `alerta_cedo` | o elo foi gravado **no bloco prometido ou antes**: a chave saiu antes da hora |
+| `alerta_arquivo` | o arquivo do bloco não pode ser baixado, ou não bate com a marca (assinatura, chaves ou resumo) |
+| `alerta_calote` | um recibo vigiado: o bloco passou (mais `--tolerancia`) sem a chave, ou a publicação saiu sem ela |
+| `alerta_falsa` | uma marca com o id do serviço **fora** da fila: falsificação, ignorada |
+| `alerta_fila` | o fio foi gasto sem marca válida, ou um elo não deixou fio: a corrente quebrou |
+
+Detalhes:
+- O estado do vigia fica num arquivo JSON, então ele continua de onde parou.
+- `--espelho` acrescenta outras fontes para baixar os arquivos.
+- `--atraso N` só olha blocos com N confirmações. O vigia ainda não trata reorganizações da
+  cadeia.
 
 ### Uma chave por pedido, derivada do mestre
 
@@ -103,7 +147,8 @@ abre depois do bloco N e com o segredo do cliente.
 | GET | `/api/pedidos/<id>` | estado; o recibo depois de pago |
 | POST | `/api/pedidos/<id>/simular` | marca como pago (só com `--simular-pagamento`) |
 | GET | `/api/blocos` | últimas publicações |
-| GET | `/api/blocos/<N>` | arquivo com as chaves privadas do bloco N e a âncora (txid, bloco) |
+| GET | `/api/blocos/<N>` | arquivo com as chaves privadas do bloco N e a âncora (txid, seq, bloco) |
+| GET | `/api/fila` | elos da fila (seq, bloco prometido, txid, altura) |
 
 ## Testes
 
@@ -111,9 +156,13 @@ abre depois do bloco N e com o segredo do cliente.
 python -m unittest discover -s tests -t .
 ```
 
-`tests/test_regtest.py` roda o ciclo completo num nó de verdade (on-chain e, com dois nós LND,
-Lightning). Os testes são pulados sem as variáveis descritas no topo do arquivo, como
-`COFRE_BITCOIN_PASTA`.
+- `tests/test_fila_vigia.py` testa o vigia contra um nó falso, com todos os alertas.
+- `tests/test_regtest.py` roda o ciclo completo num nó de verdade:
+  - on-chain e, com dois nós LND, Lightning;
+  - o vigia seguindo a fila e pegando uma revelação antecipada e uma marca falsificada.
+
+  Esses testes são pulados sem as variáveis descritas no topo do arquivo, como
+  `COFRE_BITCOIN_PASTA`.
 
 ## Limites do protótipo
 
@@ -129,3 +178,7 @@ Lightning). Os testes são pulados sem as variáveis descritas no topo do arquiv
 - **Pagamento detectado com o serviço fora do ar:** se o pagamento chega antes do bloco N mas o
   serviço só o vê depois, o pedido vira `pago_tarde`.
 - **Reembolso** de `pago_tarde` ainda é manual.
+- **Reorganizações:** nem o serviço nem o vigia tratam uma cadeia que "volta". Na mainnet, use
+  `--atraso` no vigia.
+- **Fundos da fila:** a carteira do serviço precisa de saldo para as taxas de cada elo. Sem saldo,
+  o arquivo sai no site, mas o elo fica esperando.

@@ -10,6 +10,7 @@ API (JSON):
     POST /api/pedidos/<id>/simular    marca como pago (só com --simular-pagamento)
     GET  /api/blocos                  últimas publicações
     GET  /api/blocos/<N>              arquivo com as chaves privadas do bloco N
+    GET  /api/fila                    elos da fila de publicações na cadeia
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .cadeia import CadeiaBitcoind
+from .chaves import chave_do_servico
 from .nos import BitcoinRPC, LndREST, garantir_carteira
 from .pagamentos import Lightning, OnChain, Simulado
 from .servico import Cofre, ErroPedido, carregar_mestre, conectar
@@ -66,6 +68,8 @@ def criar_handler(cofre: Cofre, simulado: Simulado | None):
                     return self._json(200, {**cofre.info(), "simulado": simulado is not None})
                 if m := re.fullmatch(r"/api/pedidos/([0-9a-f]{32})", caminho):
                     return self._json(200, cofre.pedido(m[1]))
+                if caminho == "/api/fila":
+                    return self._json(200, cofre.elos())
                 if caminho == "/api/blocos":
                     return self._json(200, cofre.publicacoes())
                 if m := re.fullmatch(r"/api/blocos/(\d{1,10})", caminho):
@@ -159,7 +163,8 @@ def main(argv=None) -> int:
 
     Path(a.db).parent.mkdir(parents=True, exist_ok=True)
     mestre = carregar_mestre(Path(a.mestre) if a.mestre else Path(a.db).with_name("mestre.chave"))
-    cofre = Cofre(conectar(a.db), mestre, CadeiaBitcoind(rpc, carteira), formas, a.preco, margem_blocos=a.margem)
+    cadeia = CadeiaBitcoind(rpc, carteira, chave_do_servico(mestre))
+    cofre = Cofre(conectar(a.db), mestre, cadeia, formas, a.preco, margem_blocos=a.margem)
 
     parar = threading.Event()
     threading.Thread(target=laco, args=(cofre, parar), daemon=True).start()

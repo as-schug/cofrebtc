@@ -66,7 +66,8 @@
 
   <section>
     <h2>Chaves já reveladas</h2>
-    <table><thead><tr><th>Bloco</th><th>Chaves</th><th>Marca na cadeia (txid)</th></tr></thead><tbody id="publicacoes"></tbody></table>
+    <table><thead><tr><th>Bloco</th><th>Chaves</th><th>Elo da fila</th><th>Marca na cadeia (txid)</th></tr></thead><tbody id="publicacoes"></tbody></table>
+    <p class="aviso" id="fila">Cada publicação gasta o elo anterior da fila: uma corrente que só o serviço consegue estender.</p>
   </section>
 </main>
 <script>
@@ -120,12 +121,19 @@ async function carregarPublicacoes() {
     a.href = "/api/blocos/" + p.bloco; a.textContent = p.bloco;
     const td1 = document.createElement("td"); td1.append(a);
     const td2 = document.createElement("td"); td2.textContent = p.quantidade;
+    const tdSeq = document.createElement("td"); tdSeq.textContent = p.seq ?? "—";
     const td3 = document.createElement("td"); const c = document.createElement("code");
     c.textContent = p.txid ? p.txid.slice(0, 20) + "…" : "aguardando"; td3.append(c);
-    tr.append(td1, td2, td3);
+    tr.append(td1, td2, tdSeq, td3);
     $("publicacoes").append(tr);
   }
-  if (!lista.length) $("publicacoes").innerHTML = '<tr><td colspan="3">Nenhuma ainda.</td></tr>';
+  if (!lista.length) $("publicacoes").innerHTML = '<tr><td colspan="4">Nenhuma ainda.</td></tr>';
+  const f = info && info.fila;
+  if (f) {
+    $("fila").textContent = `Fila na cadeia: endereço ${f.endereco}` +
+      (f.inicio ? ` · início na tx ${f.inicio.slice(0, 16)}…` + (f.inicio_altura ? ` (bloco ${f.inicio_altura})` : " (aguardando confirmação)") : " · ainda não começou") +
+      ". Cada publicação gasta o elo anterior: uma corrente que só o serviço consegue estender.";
+  }
 }
 
 $("pedir").onclick = async () => {

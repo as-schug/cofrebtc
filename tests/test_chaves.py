@@ -61,12 +61,10 @@ class TestRecibo(unittest.TestCase):
 
 
 class TestPublicacao(unittest.TestCase):
-    def test_arquivo_e_marca(self):
-        pedidos = [PEDIDO, bytes(16), b"\x07" * 16]
+    def test_arquivo_e_resumo(self):
+        pedidos = [PEDIDO, bytes(16), b"" * 16]
         arq = chaves.arquivo_publicacao(MESTRE, 900, pedidos)
-        marca = chaves.conferir_publicacao(arq)
-        self.assertEqual(len(marca), chaves.TAM_MARCA)
-        self.assertEqual(chaves.ler_marca(marca), (900, 3, bytes.fromhex(arq["resumo"])))
+        self.assertEqual(chaves.conferir_publicacao(arq).hex(), arq["resumo"])
         r = chaves.recibo(MESTRE, 900, PEDIDO)
         k = chaves.privada_do_pedido(arq, PEDIDO.hex())
         self.assertEqual(secp.publica(k).hex(), r["chave_publica"])

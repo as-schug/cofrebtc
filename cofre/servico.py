@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Callable, Mapping, Optional
 
-from . import chaves
+from . import chaves, fila
 from .cadeia import Cadeia
 from .pagamentos import FormaDePagamento
 
@@ -46,6 +46,15 @@ CREATE TABLE IF NOT EXISTS publicacoes (
     quantidade INTEGER NOT NULL,
     resumo TEXT NOT NULL,
     txid TEXT,
+    criado INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fila (
+    seq INTEGER PRIMARY KEY,
+    bloco INTEGER NOT NULL,
+    txid TEXT NOT NULL,
+    vout INTEGER NOT NULL,
+    hex TEXT NOT NULL,
+    altura INTEGER,
     criado INTEGER NOT NULL
 );
 """
@@ -94,7 +103,8 @@ class Cofre:
         self.horizonte_blocos = horizonte_blocos  # e no máximo isso (52.560 ≈ 1 ano)
         self.validade_s = validade_s
         self.relogio = relogio
-        self.servico = chaves.secp.xonly(chaves.chave_do_servico(mestre)).hex()
+        self._xonly = chaves.secp.xonly(chaves.chave_do_servico(mestre))
+        self.servico = self._xonly.hex()
         self._trava = threading.RLock()
 
     # ---------- consultas ----------
@@ -103,7 +113,16 @@ class Cofre:
         altura = self.cadeia.altura()
         return {"servico": self.servico, "altura": altura, "preco_sats": self.preco_sats,
                 "formas": sorted(self.formas), "bloco_minimo": altura + self.margem_blocos,
-                "bloco_maximo": altura + self.horizonte_blocos, "versao": chaves.VERSAO}
+                "bloco_maximo": altura + self.horizonte_blocos, "versao": chaves.VERSAO,
+                "fila": self._info_fila()}
+
+    def _info_fila(self) -> dict:
+        d = {"endereco": self.cadeia.endereco_fila(), "script": fila.script_fila(self._xonly)}
+        with self._trava:
+            row = self.db.execute("SELECT txid, altura FROM fila WHERE seq = 0").fetchone()
+        if row:
+            d.update(inicio=row["txid"], inicio_altura=row["altura"])
+        return d
 
     def _linha(self, pid: str) -> sqlite3.Row:
         row = self.db.execute("SELECT * FROM pedidos WHERE id = ?", (pid,)).fetchone()
@@ -168,6 +187,7 @@ class Cofre:
         """Confere pagamentos e publica os blocos que já chegaram. Devolve os publicados."""
         with self._trava:
             altura = self.cadeia.altura()  # uma leitura só: pagamento e publicação usam a mesma
+            self._cuidar_da_fila()
             # Pagamentos on-chain ainda podem chegar depois de a cobrança vencer; olha até
             # o bloco passar para marcar pago_tarde (e avisar do reembolso).
             for row in self.db.execute("SELECT * FROM pedidos WHERE estado = 'aguardando'"
@@ -201,13 +221,52 @@ class Cofre:
         self.db.commit()
         self._ancorar(bloco, arq)
 
-    def _ancorar(self, bloco: int, arq: dict) -> None:
+    # ---------- fila na cadeia ----------
+
+    def _ultimo_elo(self) -> Optional[sqlite3.Row]:
+        return self.db.execute("SELECT * FROM fila ORDER BY seq DESC LIMIT 1").fetchone()
+
+    def _novo_elo(self, marca: fila.Marca, fio: Optional[tuple[str, int]]) -> Optional[str]:
+        """Monta e assina o elo, grava ANTES de transmitir (se cair no meio, o próximo tick
+        retransmite o mesmo elo em vez de criar um segundo que gaste o mesmo fio)."""
         try:
-            txid = self.cadeia.ancorar(chaves.marca(bloco, len(arq["chaves"]), bytes.fromhex(arq["resumo"])))
-        except Exception:  # noqa: BLE001 — tenta de novo no próximo tick
-            return
-        self.db.execute("UPDATE publicacoes SET txid = ? WHERE bloco = ?", (txid, bloco))
+            hex_tx, txid, vout = self.cadeia.montar(marca.codificar(), fio)
+        except Exception:  # noqa: BLE001 — sem saldo, nó fora do ar...: tenta no próximo tick
+            return None
+        self.db.execute("INSERT INTO fila (seq, bloco, txid, vout, hex, criado) VALUES (?, ?, ?, ?, ?, ?)",
+                        (marca.seq, marca.bloco, txid, vout, hex_tx, int(self.relogio())))
         self.db.commit()
+        self._transmitir(hex_tx)
+        return txid
+
+    def _transmitir(self, hex_tx: str) -> None:
+        try:
+            self.cadeia.transmitir(hex_tx)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _cuidar_da_fila(self) -> None:
+        """Começa a fila se preciso, anota confirmações e retransmite elos pendentes."""
+        if self._ultimo_elo() is None:
+            self._novo_elo(fila.marca_inicio(self._xonly), None)
+        for row in self.db.execute("SELECT * FROM fila WHERE altura IS NULL ORDER BY seq").fetchall():
+            b = self._bloco_da_tx(row["txid"])
+            if b:
+                self.db.execute("UPDATE fila SET altura = ? WHERE seq = ?", (b["altura"], row["seq"]))
+                self.db.commit()
+            else:
+                self._transmitir(row["hex"])
+
+    def _ancorar(self, bloco: int, arq: dict) -> None:
+        ultimo = self._ultimo_elo()
+        if ultimo is None:
+            return  # a fila ainda não começou: tenta no próximo tick
+        marca = fila.Marca(fila.servico_id(self._xonly), ultimo["seq"] + 1, bloco, len(arq["chaves"]),
+                           bytes.fromhex(arq["resumo"]))
+        txid = self._novo_elo(marca, (ultimo["txid"], ultimo["vout"]))
+        if txid:
+            self.db.execute("UPDATE publicacoes SET txid = ? WHERE bloco = ?", (txid, bloco))
+            self.db.commit()
 
     def publicacao(self, bloco: int) -> Optional[dict]:
         with self._trava:
@@ -215,7 +274,9 @@ class Cofre:
             if row is None:
                 return None
             d = json.loads(row["arquivo"])
-            d["ancora"] = {"txid": row["txid"], **(self._bloco_da_tx(row["txid"]) or {})}
+            seq = self.db.execute("SELECT seq FROM fila WHERE txid = ?", (row["txid"],)).fetchone()
+            d["ancora"] = {"txid": row["txid"], "seq": seq[0] if seq else None,
+                           **(self._bloco_da_tx(row["txid"]) or {})}
             return d
 
     def _bloco_da_tx(self, txid: Optional[str]) -> Optional[dict]:
@@ -226,7 +287,14 @@ class Cofre:
         except Exception:  # noqa: BLE001
             return None
 
+    def elos(self) -> list[dict]:
+        with self._trava:
+            return [{"seq": r["seq"], "bloco": r["bloco"], "txid": r["txid"], "altura": r["altura"]}
+                    for r in self.db.execute("SELECT * FROM fila ORDER BY seq DESC LIMIT 100")]
+
     def publicacoes(self) -> list[dict]:
         with self._trava:
-            return [{"bloco": r["bloco"], "quantidade": r["quantidade"], "resumo": r["resumo"], "txid": r["txid"]}
-                    for r in self.db.execute("SELECT * FROM publicacoes ORDER BY bloco DESC LIMIT 100")]
+            return [{"bloco": r["bloco"], "quantidade": r["quantidade"], "resumo": r["resumo"], "txid": r["txid"],
+                     "seq": r["seq"]}
+                    for r in self.db.execute("SELECT p.*, f.seq FROM publicacoes p LEFT JOIN fila f ON f.txid = p.txid"
+                                             " ORDER BY p.bloco DESC LIMIT 100")]

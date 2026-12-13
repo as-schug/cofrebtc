@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from cofre import chaves, secp
+from cofre import chaves, fila, secp
 from cofre.pagamentos import Simulado
 from cofre.servico import Cofre, ErroPedido, conectar
 
@@ -11,20 +11,34 @@ MESTRE = b"\x42" * 32
 class CadeiaFalsa:
     def __init__(self, altura=100):
         self._altura = altura
-        self.marcas: list[bytes] = []
+        self.elos: list[tuple[bytes, tuple | None]] = []  # (marca, fio gasto)
+        self.transmitidas: list[str] = []
         self.falhar = False
+        self.falhar_transmissao = False
 
     def altura(self):
         return self._altura
 
-    def ancorar(self, dados):
+    def endereco_fila(self):
+        return "bcrt1pfila"
+
+    def montar(self, marca, fio):
         if self.falhar:
             raise RuntimeError("sem saldo")
-        self.marcas.append(dados)
-        return f"{len(self.marcas):064x}"
+        self.elos.append((marca, fio))
+        txid = f"{len(self.elos):064x}"
+        return "hex" + txid, txid, 0
+
+    def transmitir(self, hex_tx):
+        if self.falhar_transmissao:
+            raise RuntimeError("nó fora do ar")
+        self.transmitidas.append(hex_tx)
 
     def bloco_da_tx(self, txid):
         return None
+
+    def marcas(self):
+        return [fila.Marca.ler(m) for m, _ in self.elos]
 
 
 class Relogio:
@@ -72,20 +86,26 @@ class TestCofre(unittest.TestCase):
         self.cadeia._altura = 109
         self.assertEqual(self.cofre.tick(), [])
         self.assertIsNone(self.cofre.publicacao(110))
-        self.assertEqual(self.cadeia.marcas, [])
+        self.assertEqual([m.seq for m in self.cadeia.marcas()], [0])  # só o início da fila
 
         self.cadeia._altura = 110
         self.assertEqual(self.cofre.tick(), [110])
         arq = self.cofre.publicacao(110)
-        marca = chaves.conferir_publicacao(arq, self.cofre.servico)
-        self.assertEqual(self.cadeia.marcas, [marca])
+        resumo = chaves.conferir_publicacao(arq, self.cofre.servico)
+        inicio, m = self.cadeia.marcas()
+        self.assertTrue(inicio.inicio)
+        self.assertEqual((m.servico_id, m.seq, m.bloco, m.quantidade, m.resumo),
+                         (bytes.fromhex(self.cofre.servico)[:8], 1, 110, 1, resumo))
+        self.assertEqual(self.cadeia.elos[0][1], None)                  # o início não gasta fio
+        self.assertEqual(self.cadeia.elos[1][1], (f"{1:064x}", 0))     # o elo 1 gasta o fio do início
+        self.assertEqual(arq["ancora"]["seq"], 1)
         self.assertEqual([c["pedido"] for c in arq["chaves"]], [p["id"]])  # só o pago
         k = chaves.privada_do_pedido(arq, p["id"])
         self.assertEqual(secp.publica(k).hex(), d["recibo"]["chave_publica"])
         self.assertEqual(self.cofre.pedido(p["id"])["estado"], "publicado")
         self.assertEqual(self.cofre.pedido(nao_pago["id"])["estado"], "expirado")
         self.assertEqual(self.cofre.tick(), [])  # não publica de novo
-        self.assertEqual(len(self.cadeia.marcas), 1)
+        self.assertEqual(len(self.cadeia.elos), 2)
 
     def test_pagamento_depois_do_bloco_nao_recebe_recibo(self):
         p = self.cofre.criar_pedido(110, "simulado")
@@ -117,7 +137,28 @@ class TestCofre(unittest.TestCase):
         self.cadeia.falhar = False
         self.cofre.tick()
         self.assertIsNotNone(self.cofre.publicacao(110)["ancora"]["txid"])
-        self.assertEqual(len(self.cadeia.marcas), 1)
+        self.assertEqual([m.seq for m in self.cadeia.marcas()], [0, 1])
+
+    def test_elo_gravado_antes_de_transmitir_e_retransmitido(self):
+        p = self.cofre.criar_pedido(110, "simulado")
+        self.pagar(p)
+        self.cadeia.falhar_transmissao = True
+        self.cofre.tick()
+        self.cadeia._altura = 110
+        self.cofre.tick()
+        self.assertEqual(self.cadeia.transmitidas, [])
+        self.cadeia.falhar_transmissao = False
+        self.cofre.tick()  # retransmite os MESMOS elos, sem montar outros
+        self.assertEqual(len(self.cadeia.elos), 2)
+        self.assertEqual(self.cadeia.transmitidas, ["hex" + f"{1:064x}", "hex" + f"{2:064x}"])
+        self.assertEqual([e["seq"] for e in self.cofre.elos()], [1, 0])
+
+    def test_info_da_fila(self):
+        self.cofre.tick()
+        f = self.cofre.info()["fila"]
+        self.assertEqual(f["endereco"], "bcrt1pfila")
+        self.assertEqual(f["script"], fila.script_fila(bytes.fromhex(self.cofre.servico)))
+        self.assertEqual(f["inicio"], f"{1:064x}")
 
     def test_blocos_separados_e_arquivo_canonico(self):
         a = self.cofre.criar_pedido(110, "simulado")

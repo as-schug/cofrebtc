@@ -23,7 +23,7 @@ import urllib.request
 from pathlib import Path
 
 from . import chaves, secp, selo
-from .cadeia import achar_marca
+from .cadeia import conferir_elo
 
 
 def _http(url: str, corpo: dict | None = None) -> dict:
@@ -71,18 +71,22 @@ def ler_segredo(caminho: str, criar: bool = False) -> int:
 def publicacao_conferida(servidor: str, bloco: int, servico: str | None, rpc=None) -> dict:
     """Baixa o arquivo do bloco, confere assinatura e chaves e, com um nó, a marca na cadeia."""
     arq = _http(f"{servidor.rstrip('/')}/api/blocos/{bloco}")
-    marca = chaves.conferir_publicacao(arq, servico)
+    resumo = chaves.conferir_publicacao(arq, servico)
     if rpc is not None:
         ancora = arq.get("ancora") or {}
         if not ancora.get("txid"):
             raise SystemExit("a publicação ainda não tem marca na cadeia")
-        altura = achar_marca(rpc, ancora["txid"], marca, ancora.get("hash"))
-        if altura is None:
-            print("marca ainda não confirmada (na mempool)", file=sys.stderr)
-        elif altura < bloco:
-            raise SystemExit(f"marca confirmada no bloco {altura}, antes do bloco {bloco}: chave revelada cedo!")
+        elo = conferir_elo(rpc, ancora["txid"], bytes.fromhex(arq["servico"]), ancora.get("hash"))
+        m = elo.marca
+        if (m.bloco, m.quantidade, m.resumo) != (bloco, len(arq["chaves"]), resumo):
+            raise SystemExit("a marca na cadeia não corresponde a este arquivo")
+        if elo.altura is None:
+            print(f"elo {m.seq} da fila ainda não confirmado (na mempool)", file=sys.stderr)
+        elif elo.altura <= bloco:
+            raise SystemExit(f"marca confirmada no bloco {elo.altura}, antes do bloco {bloco} existir: "
+                             "chave revelada cedo!")
         else:
-            print(f"marca confirmada no bloco {altura}", file=sys.stderr)
+            print(f"elo {m.seq} da fila confirmado no bloco {elo.altura}", file=sys.stderr)
     return arq
 
 

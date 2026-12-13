@@ -19,8 +19,6 @@ from . import secp
 
 VERSAO = 1
 TAM_ID = 16
-MAGICA = b"CBK1"  # marca do OP_RETURN de publicação
-TAM_MARCA = 44     # "CBK1" | bloco u32 | quantidade u32 | resumo (32)
 
 
 def _u32(n: int) -> bytes:
@@ -91,24 +89,6 @@ def resumo_publicacao(bloco: int, entradas: list[tuple[bytes, int]]) -> bytes:
     return h.digest()
 
 
-def marca(bloco: int, quantidade: int, resumo: bytes) -> bytes:
-    if len(resumo) != 32:
-        raise ValueError("resumo deve ter 32 bytes")
-    return MAGICA + _u32(bloco) + _u32(quantidade) + resumo
-
-
-def ler_marca(dados: bytes) -> tuple[int, int, bytes]:
-    if len(dados) != TAM_MARCA or dados[:4] != MAGICA:
-        raise ValueError("não é uma marca CBK1")
-    return int.from_bytes(dados[4:8], "big"), int.from_bytes(dados[8:12], "big"), dados[12:]
-
-
-def script_op_return(dados: bytes) -> str:
-    if not 1 <= len(dados) <= 75:
-        raise ValueError("dados grandes demais para push direto")
-    return "6a" + format(len(dados), "02x") + dados.hex()
-
-
 def arquivo_publicacao(mestre: bytes, bloco: int, pedidos: list[bytes]) -> dict:
     """Arquivo com as chaves privadas de todos os pedidos pagos para o bloco."""
     ks = chave_do_servico(mestre)
@@ -123,7 +103,8 @@ def arquivo_publicacao(mestre: bytes, bloco: int, pedidos: list[bytes]) -> dict:
 
 
 def conferir_publicacao(arq: dict, servico_esperado: str | None = None) -> bytes:
-    """Confere o arquivo inteiro e devolve a marca CBK1 que deve estar na cadeia."""
+    """Confere o arquivo inteiro (assinatura e cada par de chaves) e devolve o resumo,
+    que deve ser o mesmo da marca na cadeia."""
     if arq.get("versao") != VERSAO:
         raise ValueError("versão de publicação desconhecida")
     if servico_esperado is not None and arq["servico"] != servico_esperado:
@@ -141,7 +122,7 @@ def conferir_publicacao(arq: dict, servico_esperado: str | None = None) -> bytes
     if not secp.verificar(servico, secp.hash_marcado("cofrebtc/publicacao", servico + _u32(bloco) + resumo),
                           bytes.fromhex(arq["assinatura"])):
         raise ValueError("assinatura da publicação não confere")
-    return marca(bloco, len(entradas), resumo)
+    return resumo
 
 
 def privada_do_pedido(arq: dict, pedido: str) -> int | None:
