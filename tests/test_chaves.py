@@ -1,3 +1,4 @@
+import hashlib
 import unittest
 
 from cofre import chaves, secp, selo
@@ -80,6 +81,19 @@ class TestReciboV2(unittest.TestCase):
         chaves.conferir_recibo(v1)
         with self.assertRaises(ValueError):  # a assinatura v1 não vale como v2
             chaves.conferir_recibo({**v1, "versao": 2, "na_cadeia": False})
+
+
+class TestHashDePagamento(unittest.TestCase):
+    def test_hash_sai_da_chave_e_vem_assinado(self):
+        r = chaves.recibo(MESTRE, 500, PEDIDO)
+        h = chaves.conferir_hash_pagamento(r)
+        k = chaves.chave_privada(MESTRE, 500, PEDIDO)
+        self.assertEqual(hashlib.sha256(chaves.preimagem(k)).digest(), h)
+        self.assertNotEqual(chaves.preimagem(k), k.to_bytes(32, "big"))  # a preimagem não é a própria chave
+        with self.assertRaises(ValueError):
+            chaves.conferir_hash_pagamento({**r, "hash_pagamento": "00" * 32})
+        with self.assertRaises(ValueError):
+            chaves.conferir_hash_pagamento({k2: v for k2, v in r.items() if k2 != "hash_pagamento"})
 
 
 class TestPublicacao(unittest.TestCase):

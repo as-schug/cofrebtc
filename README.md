@@ -37,6 +37,7 @@ e abrir tudo sozinho fingindo depender do serviço. É o "ataque da chave trapac
    - uma assinatura Schnorr (BIP340) do serviço sobre `(serviço, N, pedido, chave, na_cadeia)`.
      O campo `na_cadeia` diz se o serviço prometeu gravar a chave na blockchain (abaixo).
      Recibos da versão 1, sem esse campo, continuam válidos.
+   - um **hash de pagamento** assinado, para pagamentos Lightning condicionados ao bloco N (abaixo).
 
    Se a chave não aparecer, o recibo é a prova pública do calote.
 3. **Publicação.** Quando o bloco N existe, o serviço:
@@ -138,6 +139,45 @@ priv = HMAC-SHA256(mestre, "cofrebtc-chave-v1" | N | id_do_pedido) mod n
 - Uma chave por pedido, e não uma por bloco. Se todos os clientes do bloco N recebessem a mesma
   chave, bastaria um pagar e repassá-la.
 
+## Pagamento Lightning recebível só depois do bloco N
+
+A Lightning sabe dizer "devolva se não for recebido até o bloco T", mas não sabe dizer "não deixe
+receber antes do bloco N". O cofre preenche essa lacuna.
+
+1. **O recibo traz um hash.** Da chave privada de cada pedido sai também um "segredo de
+   pagamento" (a preimagem). O recibo traz o hash dele, `H`, assinado pelo serviço.
+2. **Quem vai receber cria a invoice.** Ela é uma *hold invoice* com o hash `H`. O nó dele aceita
+   o pagamento, mas não consegue concluí-lo, porque não conhece a preimagem.
+3. **Quem vai pagar confere e paga.** Antes, confere que a invoice usa o `H` do recibo e que o
+   prazo dela passa do bloco N. Depois de pago, o dinheiro fica "pendurado" no caminho.
+4. **No bloco N, quem recebe conclui.** O cofre revela a chave; dela sai a preimagem, e quem
+   recebe conclui o pagamento.
+5. **Se o cofre não revelar a tempo, o dinheiro volta.** Sem a chave até o prazo da invoice, o
+   pagamento volta sozinho para quem pagou.
+
+```
+# quem recebe
+python -m cofre.condicional receber --recibo recibo.json --sats 5000 --lnd-pasta <lnd> --lnd-porta 8081
+# quem paga, antes de pagar
+python -m cofre.condicional conferir --recibo recibo.json --invoice lnbcrt... --lnd-pasta <lnd> --lnd-porta 8082
+# quem recebe, que pode deixar rodando até o bloco N
+python -m cofre.condicional liberar --recibo recibo.json --servidor http://127.0.0.1:8020     --lnd-pasta <lnd> --lnd-porta 8081 --aguardar
+```
+
+Testado na regtest com dois nós LND (`tests/test_condicional.py`):
+- o pagamento fica pendurado e não conclui nem com uma preimagem chutada;
+- no bloco N ele conclui, e quem pagou recebe a preimagem como comprovante;
+- com um cofre que nunca revela, o pagamento volta e o saldo de quem pagou fica igual ao de antes.
+
+**Limites**
+- **Prazos curtos:** o dinheiro fica preso em cada canal da rota até o bloco N. Os nós limitam isso
+  (o LND recusa rotas acima de cerca de 2.016 blocos) e não gostam de pagamentos pendurados por
+  muito tempo. Serve para horas ou dias, não para meses.
+- **Prazo mínimo:** o LND exige pelo menos 25 blocos de prazo na invoice. O pagamento sempre
+  pode ficar pendurado pelo menos esse tempo.
+- **A fragilidade de sempre:** o cofre conhece a preimagem desde o início e poderia entregá-la
+  antes a quem recebe.
+
 ## Usar
 
 Requer Python 3.10+, sem bibliotecas externas, e um bitcoind. O LND é opcional, para Lightning.
@@ -207,6 +247,8 @@ python -m unittest discover -s tests -t .
 ```
 
 - `tests/test_fila_vigia.py` testa o vigia contra um nó falso, com todos os alertas.
+- `tests/test_condicional.py` testa o pagamento Lightning recebível só depois do bloco N (precisa
+  dos dois nós LND).
 - `tests/test_regtest.py` roda o ciclo completo num nó de verdade:
   - on-chain e, com dois nós LND, Lightning;
   - o vigia seguindo a fila e pegando uma revelação antecipada e uma marca falsificada.

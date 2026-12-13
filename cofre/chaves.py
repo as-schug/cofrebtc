@@ -66,8 +66,11 @@ def recibo(mestre: bytes, bloco: int, pedido: bytes, na_cadeia: bool = False) ->
     servico = secp.xonly(ks)
     chave = secp.publica(chave_privada(mestre, bloco, pedido))
     sig = secp.assinar(ks, mensagem_recibo(servico, bloco, pedido, chave, bool(na_cadeia)))
+    h = hash_pagamento(chave_privada(mestre, bloco, pedido))
+    sig_h = secp.assinar(ks, mensagem_hash(servico, bloco, pedido, h))
     return {"versao": VERSAO_RECIBO, "servico": servico.hex(), "bloco": bloco, "pedido": pedido.hex(),
-            "chave_publica": chave.hex(), "na_cadeia": bool(na_cadeia), "assinatura": sig.hex()}
+            "chave_publica": chave.hex(), "na_cadeia": bool(na_cadeia), "assinatura": sig.hex(),
+            "hash_pagamento": h.hex(), "assinatura_hash": sig_h.hex()}
 
 
 def conferir_recibo(r: dict, servico_esperado: str | None = None) -> None:
@@ -88,6 +91,35 @@ def conferir_recibo(r: dict, servico_esperado: str | None = None) -> None:
     if not secp.verificar(servico, mensagem_recibo(servico, r["bloco"], pedido, chave, na_cadeia),
                           bytes.fromhex(r["assinatura"])):
         raise ValueError("assinatura do recibo não confere")
+
+
+# ---------------- hash de pagamento (Lightning) ----------------
+#
+# Da chave privada sai também um "segredo de pagamento" (preimagem). O hash dele vai no
+# recibo, assinado. Uma invoice Lightning com esse hash só pode ser recebida por quem
+# conhece a preimagem, e ela só existe publicamente depois que a chave é revelada no bloco N.
+
+def preimagem(privada: int) -> bytes:
+    return secp.hash_marcado("cofrebtc/preimagem", privada.to_bytes(32, "big"))
+
+
+def hash_pagamento(privada: int) -> bytes:
+    return hashlib.sha256(preimagem(privada)).digest()
+
+
+def mensagem_hash(servico: bytes, bloco: int, pedido: bytes, h: bytes) -> bytes:
+    return secp.hash_marcado("cofrebtc/hash-pagamento", servico + _u32(bloco) + pedido + h)
+
+
+def conferir_hash_pagamento(r: dict) -> bytes:
+    """Confere a promessa assinada do hash de pagamento; devolve o hash."""
+    if "hash_pagamento" not in r:
+        raise ValueError("este recibo não traz hash de pagamento")
+    servico, pedido, h = bytes.fromhex(r["servico"]), bytes.fromhex(r["pedido"]), bytes.fromhex(r["hash_pagamento"])
+    if len(h) != 32 or not secp.verificar(servico, mensagem_hash(servico, r["bloco"], pedido, h),
+                                          bytes.fromhex(r["assinatura_hash"])):
+        raise ValueError("assinatura do hash de pagamento não confere")
+    return h
 
 
 # ---------------- publicação ----------------
