@@ -4,7 +4,8 @@ Ideias que juntam as peças que já existem: chave revelada num bloco marcado, m
 selada (`selar`/`abrir`), chave do cliente combinada com a do cofre (`combinar`) e pagamento
 Lightning que só pode ser recebido depois do bloco N (`cofre/condicional.py`).
 
-Ordem sugerida: urna → leilão → interruptor. O oráculo (item 4) é uma direção maior, à parte.
+Ordem sugerida: urna → leilão → interruptor. O oráculo (item 4) é uma direção maior, à parte, e o
+farol público (item 5) também.
 
 ## 1. Urna: votação ou palpites selados
 
@@ -186,6 +187,36 @@ Fontes consultadas:
 - https://docs.rs/crate/ddk/1.1.0/source/src/nostr/messages.rs
 - https://docs.rs/crate/ddk-messages/1.0.11/source/src/oracle_msgs.rs
 - https://www.spark.money/research/bitcoin-dlc-oracle-attestation-markets
+
+## 5. Farol público: uma chave por bloco, de graça
+
+- **A ideia:**
+  - Um serviço livre e gratuito publica de antemão a chave pública de cada bloco futuro.
+  - Revela a privada correspondente quando o bloco chega, **nunca antes** (no mínimo
+    depois de algumas confirmações, por exemplo 6, para uma reorganização não bagunçar
+    a ordem).
+  - É o cofrebtc sem pedido nem pagamento.
+- **Vazar não é problema:**
+  - quem usa faz a própria derivação por cima da chave do farol;
+  - o protocolo fica fechado entre as partes interessadas;
+  - o farol só entrega o "relógio".
+- **Cadeia de hashes (custo quase zero):**
+  - a chave do bloco *h* é o hash da chave do bloco *h+1*: `k_h = H(k_{h+1})`;
+  - a cadeia é gerada de trás para frente, a partir de **um único segredo** lá no fim
+    (por exemplo 1 milhão de blocos, uns 19 anos);
+  - todas as chaves públicas são publicadas de uma vez, no começo;
+  - a cada bloco sai só um número de 32 bytes, e qualquer um confere que `H(k_h)` bate
+    com a chave revelada antes;
+  - revelar a chave de hoje entrega todas as do passado e nenhuma do futuro;
+  - não há banco de dados nem cobrança.
+- **O único risco de verdade: o farol sumir e parar de revelar.**
+  - Defesa: o segredo do fim da cadeia é dividido em partes (Shamir, por exemplo 2 de 3)
+    entregues a pessoas ou lugares de confiança.
+  - Se o servidor morrer, duas partes reconstroem o segredo e o farol continua de onde
+    parou.
+  - Quem guarda uma parte não aprende nada sozinho.
+- **Onde publicar:** o relay Nostr próprio, quando estiver no ar, mais uma página simples.
+- **Serve para:** urna, leilão selado, mensagem para o futuro e o "homem morto" (itens 1 a 3).
 
 ## Outras anotações
 
