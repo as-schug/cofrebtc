@@ -218,6 +218,38 @@ Fontes consultadas:
 - **Onde publicar:** o relay Nostr próprio, quando estiver no ar, mais uma página simples.
 - **Serve para:** urna, leilão selado, mensagem para o futuro e o "homem morto" (itens 1 a 3).
 
+### Desenho preferido: API com caminho `m/bloco'/blocos'`
+
+- **O caminho diz quando abre:** `m/980939'/15'` é a chave que abre 15 blocos depois do
+  980939, ou seja, no 980954.
+- **Pedir a pública:** a API calcula na hora a chave pública de qualquer caminho, sem
+  precisar publicar lista antes.
+- **Pedir o segredo:** a mesma API só entrega a privada depois que o bloco de abertura foi
+  minerado, com as confirmações combinadas.
+- **Derivação endurecida (o `'`) é obrigatória:**
+  - No BIP32 normal, quem tem a xpub deriva sozinho as públicas filhas, mas basta **uma**
+    privada filha revelada para calcular a privada mestra, por subtração.
+  - No farol, a primeira revelação entregaria todas as chaves futuras de uma vez e
+    acabaria com o relógio.
+  - Endurecida, revelar uma chave não entrega a mestra nem as outras.
+- **Continua sendo chave do Bitcoin** (secp256k1): serve para `combinar` e para DLC.
+- **Um segredo só:** tudo sai de uma semente, guardada dividida com Shamir, como acima.
+  A cadeia de hashes fica como alternativa mais simples, de uma chave por bloco de abertura.
+- **Resposta assinada:**
+  - a API assina cada resposta, por exemplo "a pública de m/980939'/15' é X e abre no
+    980954", como o recibo do cofrebtc;
+  - o usuário fica com prova da promessa;
+  - se o farol der públicas diferentes a pessoas diferentes para o mesmo caminho, fica
+    provado.
+- **Calcular sozinho, sem a API:**
+  - com chave do Bitcoin não dá com segurança;
+  - só com criptografia baseada em identidade, como o drand/tlock: uma pública mestra e
+    qualquer um deriva a pública de qualquer nome (`980939/15`), sem que revelar um nome
+    entregue os outros;
+  - usa outra curva (BLS12-381), então serve só para selar mensagens, não como chave do
+    Bitcoin nem para DLC;
+  - fica como extra, se algum uso precisar selar sem consultar a API.
+
 ## Outras anotações
 
 - **OpenTimestamps:** ancorar os arquivos de publicação de graça, como segunda prova ao lado
